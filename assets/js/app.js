@@ -21,6 +21,60 @@
   global.Actions = global.Actions || {};
   var Views = global.Views, Actions = global.Actions;
 
+  /* ------------------------------------------------ حالة الوصول (الاشتراك) */
+
+  function accessState() {
+    return (App.user && App.user.access) || { canWrite: true, accessUntil: null, daysLeft: null };
+  }
+
+  function openRenewSheet() {
+    var a = accessState();
+    UI.openSheet({
+      title: 'تجديد الاشتراك',
+      sub: a.accessUntil ? ('الاشتراك واقف على ' + UI.dateShort(a.accessUntil)) : 'الحساب لسه ماتفعّلش',
+      body: '<div class="card tight" style="margin-bottom:12px"><div class="small">الحساب دلوقتي <b>قراءة بس</b>: بتشوف بياناتك وتصدّرها، بس مش بتسجل حركة جديدة. دخّل كود التجديد اللي جالك من صاحب الحساب.</div></div>' +
+        '<div class="field"><label for="renCode">كود التجديد</label>' +
+        '<input id="renCode" type="text" autocapitalize="characters" placeholder="THS-XXXX-XXXX" style="direction:ltr;text-align:center;letter-spacing:3px;font-weight:700"></div>' +
+        '<button class="btn block" data-action="redeemCode">تفعيل الكود</button>'
+    });
+  }
+
+  Actions.openRenew = function () { openRenewSheet(); };
+
+  Actions.redeemCode = function () {
+    var input = document.getElementById('renCode');
+    var code = input ? input.value : '';
+    API.redeemCode(code).then(function (r) {
+      UI.closeSheet();
+      UI.toast('الاشتراك اتفعّل لحد ' + UI.dateShort(r.accessUntil));
+      App.user = Object.assign({}, App.user, { access: r.access });
+      if (location.hash === '#/activate') location.hash = '#/collect';
+      else render();
+    }).catch(function (e) { UI.toast(e.message, true); });
+  };
+
+  function writable() {
+    if (accessState().canWrite) return true;
+    openRenewSheet();
+    return false;
+  }
+
+  function accessBanner() {
+    var a = accessState();
+    if (!a.canWrite) {
+      return '<div class="card tight" style="border-color:var(--danger);margin-bottom:12px">' +
+        '<div class="small"><b>الحساب قراءة بس.</b> ' +
+        (a.accessUntil ? ('الاشتراك وقف على ' + UI.dateShort(a.accessUntil) + '. ') : 'الحساب لسه ماتفعّلش. ') +
+        'تقدر تشوف بياناتك وتصدّرها، ومش هتقدر تسجل حركة جديدة.</div>' +
+        '<button class="btn sm" style="margin-top:8px" data-action="openRenew">دخّل كود تجديد</button></div>';
+    }
+    if (a.daysLeft != null && a.daysLeft <= 5) {
+      return '<div class="card tight" style="margin-bottom:12px"><div class="small">الاشتراك شغال فاضل ' +
+        a.daysLeft + ' يوم — جدد من صاحب الحساب قبل ما يخلص.</div></div>';
+    }
+    return '';
+  }
+
   /* ------------------------------------------------------------- أدوات */
 
   function parts() {
@@ -82,7 +136,7 @@
         '<button class="icon-btn" data-action="openProfile" title="حسابي">' + UI.icon('users', 15) + '</button>' +
         '<button class="icon-btn" data-action="logout" title="خروج">' + UI.icon('logout', 15) + '</button>' +
       '</header>' +
-      '<main class="wrap">' + body + '</main>' + tabs;
+      '<main class="wrap">' + accessBanner() + body + '</main>' + tabs;
   }
 
   function backLink(href, label) {
@@ -119,15 +173,11 @@
       '<div class="login-wrap"><div class="login-card">' +
         '<div class="login-logo">ت</div>' +
         '<h1 class="login-title">تحصيل</h1>' +
-        '<p class="login-sub">دفتر تحصيل المندوب — بياناتك على جهازك</p>' +
+        '<p class="login-sub">دفتر تحصيل المندوب</p>' +
         '<div class="login-err" id="authErr"></div>' +
         '<div id="authForm"></div>' +
         '<div class="demo-box">' +
-          '<div class="demo-title">حساب المالك</div>' +
-          '<div class="demo-item" data-action="ownerEntry"><span class="dn">دخول المالك / إنشاء حساب المالك</span><span class="dp">إصدار أكواد تفعيل المناديب</span></div>' +
-          '<div class="demo-title" style="margin-top:12px">تجربة</div>' +
-          '<div class="demo-item" data-action="authDemo"><span class="dn">جرّب ببيانات جاهزة</span><span class="dp">عملاء محمد أمين · 82 عميل</span></div>' +
-          '<div class="demo-item" data-action="resetAll"><span class="dn">مسح كل البيانات على الجهاز</span><span class="dp">لبداية نظيفة</span></div>' +
+          '<div class="demo-item" data-action="ownerEntry"><span class="dn">دخول المالك</span><span class="dp">أكواد المناديب وحساباتهم</span></div>' +
         '</div>' +
       '</div></div>';
 
@@ -151,53 +201,71 @@
             '<input id="loginPass" name="password" type="password" autocomplete="current-password" placeholder="••••••"></div>' +
           '<button class="btn block" type="submit" id="authBtn">دخول</button>' +
         '</form>' +
-        '<div style="display:flex;justify-content:space-between;margin-top:12px">' +
-          '<a href="#/signup" data-action="authSignup" class="small">حساب جديد</a>' +
-          '<a href="#/recover" data-action="authRecover" class="small">نسيت كلمة السر؟</a>' +
-        '</div>';
+        '<div class="hint" style="text-align:center;margin-top:12px">الحساب بيتعمل من عند صاحب الحساب. لو معاك كود تفعيل، سجّل دخول الأول وبعدها هتلاقي مكان الكود.</div>' +
+        '<div style="text-align:center;margin-top:8px"><a href="#/activate" class="small">معايا كود تفعيل / تجديد</a></div>';
     } else if (mode === 'signup') {
       box.innerHTML =
-        '<form data-form="signup" novalidate>' +
-          '<div class="field"><label for="suCode">كود التفعيل</label>' +
-            '<input id="suCode" name="code" type="text" autocapitalize="characters" placeholder="XXXX-XXXX" style="direction:ltr;text-align:center;letter-spacing:3px;font-weight:700">' +
-            '<div class="hint">الكود بيجي من صاحب الحساب، وبيتستخدم مرة واحدة. مفيش حساب من غيره.</div></div>' +
-          '<div class="field"><label for="suName">اسمك</label>' +
-            '<input id="suName" name="name" type="text" autocomplete="name" placeholder="مثال: محمد أمين"></div>' +
-          '<div class="field"><label for="suUser">اسم المستخدم</label>' +
-            '<input id="suUser" name="username" type="text" autocomplete="username" autocapitalize="none" placeholder="حروف إنجليزي وأرقام"><div class="err">3–20 حرف إنجليزي أو أرقام.</div></div>' +
-          '<div class="field"><label for="suPhone">رقم الموبايل</label>' +
-            '<input id="suPhone" name="phone" type="tel" inputmode="numeric" placeholder="01xxxxxxxxx"></div>' +
-          '<div class="field"><label for="suArea">مناطقك</label>' +
-            '<div style="display:flex;gap:8px">' +
-              '<input id="suArea" name="area" type="text" list="areaList" placeholder="اكتب اسم المنطقة">' +
-              '<button type="button" class="btn sm" data-action="addArea">إضافة</button>' +
-            '</div>' +
-            '<datalist id="areaList">' + areas.map(function (a) { return '<option value="' + UI.esc(a) + '">'; }).join('') + '</datalist>' +
-            '<div class="chips" id="areaChips" style="margin-top:8px"></div></div>' +
-          '<div class="field"><label for="suPass">كلمة السر (6 حروف على الأقل)</label>' +
-            '<input id="suPass" name="password" type="password" autocomplete="new-password" placeholder="••••••">' +
-            '<div class="hint">بتتخزن مشفّرة (PBKDF2-SHA256 مع ملح خاص بكل حساب) — مش نص صريح.</div></div>' +
-          '<div class="field"><label for="suPass2">تأكيد كلمة السر</label>' +
-            '<input id="suPass2" name="password2" type="password" autocomplete="new-password" placeholder="••••••"><div class="err">كلمتين السر مش متطابقين.</div></div>' +
-          '<button class="btn block" type="submit" id="authBtn">إنشاء الحساب</button>' +
-        '</form>' +
-        '<div style="text-align:center;margin-top:12px"><a href="#/login" data-action="authLogin" class="small">عندي حساب — دخول</a></div>';
+        '<div class="card tight"><div class="small">التسجيل مقفول: حساب المندوب بيتعمل من عند صاحب الحساب (اسم + كلمة سر)، وبعدها بيدخل من هنا. ' +
+        'الكود اللي بيجي بعد كده هو اللي بيفعّل الشغل (تفعيل أول مرة أو تجديد شهري).</div></div>' +
+        '<div style="text-align:center;margin-top:12px"><a href="#/login" data-action="authLogin" class="small">رجوع للدخول</a></div>';
     } else {
       box.innerHTML =
-        '<form data-form="recover" novalidate>' +
-          '<div class="field"><label for="rcUser">اسم المستخدم</label>' +
-            '<input id="rcUser" name="username" type="text" autocapitalize="none"></div>' +
-          '<div class="field"><label for="rcCode">رمز الاسترجاع</label>' +
-            '<input id="rcCode" name="code" type="text" autocapitalize="characters" placeholder="XXXX-XXXX-XXXX">' +
-            '<div class="hint">الرمز اللي ظهرلك وقت إنشاء الحساب مرة واحدة. لو ضاع، مفيش استرجاع تاني.</div></div>' +
-          '<div class="field"><label for="rcPass">كلمة سر جديدة</label>' +
-            '<input id="rcPass" name="password" type="password" autocomplete="new-password"></div>' +
-          '<button class="btn block" type="submit" id="authBtn">تغيير كلمة السر</button>' +
-        '</form>' +
+        '<div class="card tight"><div class="small">استرجاع كلمة السر بقى من عند صاحب الحساب: هو اللي بيعمل reset للحساب من لوحة الباك إند. ' +
+        'مفيش رسايل SMS في التطبيق.</div></div>' +
         '<div style="text-align:center;margin-top:12px"><a href="#/login" data-action="authLogin" class="small">رجوع للدخول</a></div>';
     }
     renderAreaChips('areaChips', 'signupAreas', 'removeArea');
   }
+
+
+  /* ------------------------------------------------ شاشة التفعيل / التجديد */
+
+  Views.activate = function () {
+    setTabs(false);
+    var a = accessState();
+    var head = a.canWrite
+      ? '<div class="card tight" style="margin-bottom:12px"><div class="small">حسابك شغال لحد ' +
+          (a.accessUntil ? UI.dateShort(a.accessUntil) : '—') + '. لو معاك كود تجديد جديد، دخّله هنا.</div></div>'
+      : (!a.accessUntil
+        ? '<div class="card tight" style="margin-bottom:12px"><div class="small"><b>أهلاً، حسابك جاهز.</b> ' +
+            'دخّل الكود اللي جاله من صاحب الحساب وتبدأ تسجل شغلك. لحد ما تدخّله، تقدر تشوف وتصدّر بس.</div></div>'
+        : '<div class="card tight" style="border-color:var(--danger);margin-bottom:12px"><div class="small">' +
+          '<b>حسابك قراءة بس.</b> ' +
+          (a.accessUntil ? ('الاشتراك وقف على ' + UI.dateShort(a.accessUntil) + '. ') : 'الحساب لسه ماتفعّلش. ') +
+          'تقدر تشوف بياناتك وتصدّرها من غير نت، بس مش هتقدر تسجل حركة جديدة لحد ما تفعّل كود.</div></div>');
+
+    var body =
+      '<header class="topbar">' +
+        '<div class="brand"><div class="brand-mark">ت</div>' +
+          '<div class="brand-text"><div class="brand-name">التفعيل</div>' +
+          '<div class="brand-sub">' + UI.esc(App.user ? App.user.name : '') + '</div></div></div>' +
+        '<div class="topbar-spacer"></div>' +
+        '<button class="icon-btn" data-action="logout" title="خروج">' + UI.icon('logout', 15) + '</button>' +
+      '</header>' +
+      '<main class="wrap">' + head +
+        '<div class="card">' +
+          '<div class="card-head"><div class="card-title">كود التفعيل / التجديد</div></div>' +
+          '<div class="field"><label for="actCode">الكود</label>' +
+            '<input id="actCode" type="text" autocapitalize="characters" placeholder="THS-XXXX-XXXX" ' +
+            'style="direction:ltr;text-align:center;letter-spacing:3px;font-weight:700"></div>' +
+          '<button class="btn block" data-action="redeemCodeFromPage">تفعيل</button>' +
+          '<div class="hint" style="margin-top:8px">الكود بيجي من صاحب الحساب، وبيتستخدم مرة واحدة.</div>' +
+        '</div>' +
+        '<div class="card"><div class="small">تقدر تفتح كشفك وتصدّره في أي وقت حتى وأنت قراءة بس: ' +
+          '<a href="#/report">الكشف</a> · <a href="#/history">السجل</a></div></div>' +
+      '</main>';
+    document.getElementById('app').innerHTML = body;
+  };
+
+  Actions.redeemCodeFromPage = function () {
+    var input = document.getElementById('actCode');
+    API.redeemCode(input ? input.value : '').then(function (r) {
+      UI.toast('الاشتراك اتفعّل لحد ' + UI.dateShort(r.accessUntil));
+      App.user = Object.assign({}, App.user, { access: r.access });
+      location.hash = '#/collect';
+      render();
+    }).catch(function (e) { UI.toast(e.message, true); });
+  };
 
   /* -------------------------------------------------------- شاشة التحصيل */
 
@@ -399,6 +467,7 @@
   var mvDraft = null;
 
   function openMovementSheet(merchantId, type) {
+    if (!writable()) return;
     API.getMerchant(merchantId).then(function (m) {
       mvDraft = { merchant: m, type: ['send', 'collect', 'ret'].indexOf(type) > -1 ? type : 'collect', clientId: UI.uuid(), receipt: null, method: null };
       UI.openSheet({
@@ -570,14 +639,18 @@
         '<input id="pfCur" name="current" type="password" autocomplete="current-password" placeholder="••••••"></div>' +
       '<div class="field"><label for="pfNew">كلمة سر جديدة (اتركها فاضية لو مش عايز تغيّرها)</label>' +
         '<input id="pfNew" name="newpass" type="password" autocomplete="new-password" placeholder="••••••"></div>' +
-      '<div class="field"><label>الموبايل (الدخول)</label>' +
+      '<div class="field"><label>الموبايل</label>' +
         '<input type="text" value="' + UI.esc(me.phone) + '" readonly style="background:#f6f8fb"></div>' +
       '<button class="btn block" type="submit">حفظ</button></form>' +
       '<div class="divider"></div>' +
       '<div class="btn-row"><button class="btn ghost sm" data-action="backupJson">' + UI.icon('download', 13) + ' نسخة احتياطية JSON</button>' +
-      '<button class="btn ghost sm" data-action="logout">خروج</button></div>';
+      '<button class="btn ghost sm" data-action="logout">خروج</button></div>' +
+      '<div class="divider"></div>' +
+      '<div class="tiny muted" style="margin-bottom:6px">مسح بيانات الجهاز</div>' +
+      '<div class="small" style="margin-bottom:8px">بيمسح الدخول والنسخة المحلية من جهازك. بياناتك على السيرفر مش بتتمسح.</div>' +
+      '<button class="btn ghost sm" data-action="resetAll" style="color:var(--danger)">مسح بيانات الجهاز</button>';
     UI.openSheet({
-      title: 'حسابي', sub: 'بياناتك محفوظة على الجهاز ده', body: body,
+      title: 'حسابي', sub: 'بياناتك على السيرفر، ونسخة منها على الجهاز', body: body,
       onMount: function () {
         App.state.profileAreas = (me.areas || []).slice();
         renderAreaChips('profileAreaChips', 'profileAreas', 'removeProfileArea');
@@ -592,24 +665,21 @@
   Actions.authRecover = function () { location.hash = '#/recover'; };
   Actions.ownerEntry = function () { location.hash = App.ownerExists ? '#/owner/login' : '#/owner/setup'; };
 
-  Actions.authDemo = function () {
-    API.demoLogin().then(function (u) {
-      App.user = u;
-      App.state.dayDate = null;
-      App.state.reportDate = null;
-      location.hash = '#/collect';
-      render();
-    }).catch(function (err) { UI.toast(err.message, true); });
-  };
-
   Actions.resetAll = function () {
-    if (!confirm('هتمسح كل البيانات المحفوظة على الجهاز (تجار، حركات، صور إيصالات). متأكد؟')) return;
-    API.resetAll().then(function () {
-      App.user = null;
-      location.hash = '';
-      Views.welcome('signup');
-      UI.toast('اتمسحت البيانات');
-    });
+    API.outbox().then(function (ob) {
+      if (ob && ob.pending > 0) {
+        UI.toast('فيه ' + ob.pending + ' حركة لسه مطلعوش للسيرفر — استنى النت يرجع وبعدين امسح.', true);
+        return;
+      }
+      if (!confirm('هيتمسح الدخول والنسخة المحلية من الجهاز ده. بياناتك على السيرفر مش بتتمسح. متأكد؟')) return;
+      API.resetAll().then(function () {
+        App.user = null;
+        App.owner = null;
+        location.hash = '';
+        Views.welcome('login');
+        UI.toast('اتمسحت بيانات الجهاز');
+      }).catch(function (e) { UI.toast(e.message, true); });
+    }).catch(function (e) { UI.toast(e.message, true); });
   };
 
   Actions.logout = function () {
@@ -675,14 +745,25 @@
   Actions.collectFor = function (el) { openMovementSheet(el.getAttribute('data-id'), 'collect'); };
 
   Actions.viewReceipt = function (el) {
-    UI.openSheet({ title: 'صورة الإيصال', body: '<img src="' + el.getAttribute('data-src') + '" alt="إيصال" style="width:100%;border-radius:12px">' });
+    var src = el.getAttribute('data-src') || '';
+    var path = el.getAttribute('data-path');
+    if (!src && path) {
+      UI.toast('بيفتح الصورة...');
+      API.receiptUrl(path).then(function (url) {
+        UI.openSheet({ title: 'صورة الإيصال', body: '<img src="' + url + '" alt="إيصال" style="width:100%;border-radius:12px">' });
+      }).catch(function (e) { UI.toast(e.message, true); });
+      return;
+    }
+    UI.openSheet({ title: 'صورة الإيصال', body: '<img src="' + src + '" alt="إيصال" style="width:100%;border-radius:12px">' });
   };
 
   Actions.openAddMerchant = function () {
+    if (!writable()) return;
     UI.openSheet({ title: 'عميل جديد', sub: 'بيظهر في قائمتك انت بس', body: merchantForm({}) });
   };
 
   Actions.openEditMerchant = function (el) {
+    if (!writable()) return;
     API.getMerchant(el.getAttribute('data-id')).then(function (m) {
       UI.openSheet({ title: 'تعديل بيانات العميل', body: merchantForm(m) });
     }).catch(function (err) { UI.toast(err.message, true); });
@@ -698,11 +779,11 @@
       return;
     }
     btn.disabled = true; btn.textContent = 'بيدخل...';
-    API.login(form.username.value, form.password.value).then(function (u) {
+    API.login({ username: form.username.value, password: form.password.value }).then(function (u) {
       App.user = u;
       App.state.dayDate = null;
       App.state.reportDate = null;
-      location.hash = '#/collect';
+      location.hash = (u && u.access && u.access.canWrite === false) ? '#/activate' : '#/collect';
       render();
     }).catch(function (e2) {
       btn.disabled = false; btn.textContent = 'دخول';
@@ -947,6 +1028,7 @@
     if (!App.user) {
       if (p[0] === 'owner') {
         if (p[1] === 'setup') return Views.ownerSetup();
+        if (App.owner && p[1] === 'rep' && p[2] && Views.ownerRep) return Views.ownerRep(p[2]);
         if (App.owner) return Views.owner();
         return Views.ownerLogin();
       }
@@ -959,6 +1041,7 @@
       return;
     }
     if (!p.length) { location.replace('#/collect'); return; }
+    if (p[0] === 'activate') { Views.activate(); return; }
     if (p[0] === 'merchant') { Views.merchant(p[1]); return; }
     var fn = Views[p[0]];
     if (!fn) { Views.collect(); return; }
