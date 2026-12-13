@@ -17,7 +17,7 @@
         var isSend = x.type === 'send';
         return '<div class="row">' +
           '<div class="avatar" style="' + (isSend ? 'background:#eef2f7;color:#40546d' : '') + '">' +
-            (isSend ? '↗' : '↘') + '</div>' +
+            UI.icon(isSend ? 'out' : 'in', 18) + '</div>' +
           '<div class="body"><div class="title">' + UI.esc(x.merchantName) + '</div>' +
             '<div class="sub">' + UI.timeOf(x.createdAt) + ' · ' + (isSend ? 'إرسال' : 'تحصيل') +
             (x.note ? ' · ' + UI.esc(x.note) : '') + (x.receipt ? ' · إيصال' : '') + '</div></div>' +
@@ -43,7 +43,7 @@
         ['تحصيل اليوم', d.snapshot.collected],
         ['اتسلّم عند القفل', d.snapshot.handed],
         ['نقدية اترحّلت', d.snapshot.closingCash],
-        ['المرتجعات وقت القفل', d.snapshot.balanceTotal]
+        ['مرتجع وقت القفل', d.snapshot.balanceTotal]
       ].map(function (r) {
         return '<div class="flex-between"><span class="muted">' + r[0] + '</span><b class="num">' + UI.money(r[1]) + ' ج.م</b></div>';
       }).join('') : '';
@@ -102,14 +102,14 @@
         '<div class="kpi-grid">' +
           '<div class="kpi accent"><div class="k-label">' + UI.icon('store', 13) + ' إرسال اليوم</div><div class="k-value num">' + UI.money(d.sent) + '</div></div>' +
           '<div class="kpi"><div class="k-label">' + UI.icon('collect', 13) + ' تحصيل اليوم</div><div class="k-value num">' + UI.money(d.collected) + '</div></div>' +
-          '<div class="kpi"><div class="k-label">مرتجعات اليوم</div><div class="k-value num">' + UI.money(d.returns) + '</div></div>' +
+          '<div class="kpi"><div class="k-label">مرتجع اليوم</div><div class="k-value num">' + UI.money(d.returns) + '</div></div>' +
           '<div class="kpi"><div class="k-label">عدد التجار</div><div class="k-value num">' + d.merchantsCount + '</div></div>' +
         '</div>' +
 
         '<div class="card tight" style="margin-bottom:14px"><div class="flex-between">' +
-          '<div><div class="small muted">إجمالي المرتجعات على التجار</div>' +
+          '<div><div class="small muted">إجمالي المرتجع على التجار</div>' +
           '<div style="font-weight:800;font-size:18px" class="num">' + UI.money(d.balanceTotal) + ' ج.م</div></div>' +
-          '<div style="text-align:left"><div class="small muted">' + (d.overage > 0 ? 'زيادة تحصيل' : 'تجار عليهم مرتجعات') + '</div>' +
+          '<div style="text-align:left"><div class="small muted">' + (d.overage > 0 ? 'زيادة تحصيل' : 'تجار عليهم مرتجع') + '</div>' +
           '<div style="font-weight:800;font-size:18px;' + (d.overage > 0 ? 'color:var(--danger)' : '') + '" class="num">' +
           UI.money(d.overage > 0 ? d.overage : d.merchantsWithBalance) + '</div></div>' +
         '</div></div>' +
@@ -211,7 +211,7 @@
           '<div class="table-wrap"><table class="rep-table">' +
             '<thead><tr><th class="c">#</th><th>التاجر</th><th>المنطقة</th>' +
               '<th class="num">إرسال اليوم</th><th class="num">تحصيل اليوم</th>' +
-              '<th class="num">مرتجعات اليوم</th><th class="num">الرصيد الحالي</th><th>الدفع</th></tr></thead>' +
+              '<th class="num">مرتجع اليوم</th><th class="num">الرصيد الحالي</th><th>الدفع</th></tr></thead>' +
             '<tbody>' + (rows || '<tr><td colspan="8" class="muted">مفيش حركات في اليوم ده</td></tr>') + '</tbody>' +
             '<tfoot><tr><td colspan="3">الإجمالي</td>' +
               '<td class="num">' + UI.money(r.sentTotal) + '</td>' +
@@ -220,15 +220,15 @@
               '<td class="num">' + UI.money(r.balanceTotal) + '</td><td></td></tr></tfoot>' +
           '</table></div>' +
           '<div class="rep-totals">' +
-            '<div><span>إجمالي المرتجعات</span><b class="num">' + UI.money(r.returnsTotal) + ' ج.م</b></div>' +
+            '<div><span>إجمالي المرتجع</span><b class="num">' + UI.money(r.returnsTotal) + ' ج.م</b></div>' +
             '<div><span>زيادة تحصيل</span><b class="num"' + (r.overageTotal > 0 ? ' style="color:#b8382c"' : '') + '>' +
               UI.money(r.overageTotal) + ' ج.م</b></div>' +
-            '<div><span>صافي المرتجعات</span><b class="num">' + UI.money(r.returnsTotal - r.overageTotal) + ' ج.م</b></div>' +
+            '<div><span>صافي المرتجع</span><b class="num">' + UI.money(r.returnsTotal - r.overageTotal) + ' ج.م</b></div>' +
           '</div>' +
           '<div class="rep-notes">' +
             '<div class="rep-notes-title">ملاحظات</div>' +
             '<div class="rep-notes-body">' + (r.note ? UI.esc(r.note) : '<span class="muted">—</span>') + '</div>' +
-            (r.notVisitedCount ? '<div class="tiny muted" style="margin-top:6px">تجار عليهم مرتجعات ولم يتم تحصيل منهم: ' +
+            (r.notVisitedCount ? '<div class="tiny muted" style="margin-top:6px">تجار عليهم مرتجع ولم يتم تحصيل منهم: ' +
               r.notVisitedCount + ' (' + UI.esc(r.notVisited.slice(0, 4).join('، ')) + (r.notVisited.length > 4 ? '…' : '') + ')</div>' : '') +
           '</div>' +
           '<div class="rep-sign">' +
@@ -302,7 +302,8 @@
 
   /* ------------------------------------------------- قفل اليوم وافتتاحيته */
 
-  Actions.openHandover = function () { openHandoverSheet(); };
+  Actions.openHandover = function () {
+    if (!writable()) return; openHandoverSheet(); };
 
   Actions.submit_handover = function (form) {
     var btn = form.querySelector('button[type="submit"]');
@@ -323,6 +324,7 @@
   };
 
   Actions.editOpening = function () {
+    if (!writable()) return;
     API.daySheet(API.today()).then(function (d) {
       var body = '<form data-form="opening" novalidate>' +
         '<div class="field"><label for="opAmount">كاش في إيدك أول اليوم</label>' +
@@ -347,6 +349,7 @@
   };
 
   Actions.openCloseDay = function () {
+    if (!writable()) return;
     var date = App.state.dayDate || API.today();
     API.daySheet(date).then(function (d) {
       if (!d.canClose) return UI.toast('اليوم ده مش قابل للقفل', true);
@@ -418,8 +421,8 @@
         'افتتاحية اليوم: ' + UI.money(d.opening) + ' ج.م',
         'إرسال اليوم: ' + UI.money(d.sent) + ' ج.م',
         'تحصيل اليوم: ' + UI.money(d.collected) + ' ج.م (كاش ' + UI.money(d.cash) + ' · محفظة ' + UI.money(d.wallet) + ' · فوري ' + UI.money(d.fawry) + ')',
-        'مرتجعات اليوم: ' + UI.money(d.returns) + ' ج.م',
-        'إجمالي المرتجعات على التجار: ' + UI.money(d.balanceTotal) + ' ج.م',
+        'مرتجع اليوم: ' + UI.money(d.returns) + ' ج.م',
+        'إجمالي المرتجع على التجار: ' + UI.money(d.balanceTotal) + ' ج.م',
         'عدد التجار: ' + d.merchantsCount + ' · عدد الحركات: ' + d.movementsCount,
         'مسلَّم: ' + UI.money(d.handedAll) + ' ج.م',
         'النقدية في اليد: ' + UI.money(d.cashInHand) + ' ج.م'
@@ -458,7 +461,7 @@
     var date = App.state.dayDate || API.today();
     API.report(date).then(function (r) {
       UI.downloadCsv('tahseel-' + date + '.csv',
-        ['التاريخ', 'التاجر', 'المنطقة', 'إرسال اليوم', 'تحصيل اليوم', 'مرتجعات اليوم', 'الرصيد الحالي', 'الدفع', 'ملاحظة'],
+        ['التاريخ', 'التاجر', 'المنطقة', 'إرسال اليوم', 'تحصيل اليوم', 'مرتجع اليوم', 'الرصيد الحالي', 'الدفع', 'ملاحظة'],
         r.rows.map(function (x) {
           return [date, x.merchantName, x.area, x.sentToday, x.collectedToday, x.returnsToday,
             x.balance, x.methods.map(UI.methodLabel).join(' + '), x.note || ''];
@@ -468,7 +471,7 @@
           ['افتتاحية اليوم', r.opening],
           ['كاش', r.cash], ['محفظة', r.wallet], ['فوري', r.fawry],
           ['مسلَّم', r.handed], ['المفروض في اليد', r.expectedInHand],
-          ['إجمالي المرتجعات', r.returnsTotal], ['زيادة تحصيل', r.overageTotal]
+          ['إجمالي المرتجع', r.returnsTotal], ['زيادة تحصيل', r.overageTotal]
         ]));
       UI.toast('تم تصدير كشف ' + UI.dateShort(date));
     });
