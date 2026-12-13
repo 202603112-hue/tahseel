@@ -123,8 +123,10 @@
         '<div class="login-err" id="authErr"></div>' +
         '<div id="authForm"></div>' +
         '<div class="demo-box">' +
-          '<div class="demo-title">أول مرة تستخدمه؟</div>' +
-          '<div class="demo-item" data-action="authDemo"><span class="dn">جرّب ببيانات جاهزة</span><span class="dp">مندوب تجريبي · ٧ تجار</span></div>' +
+          '<div class="demo-title">حساب المالك</div>' +
+          '<div class="demo-item" data-action="ownerEntry"><span class="dn">دخول المالك / إنشاء حساب المالك</span><span class="dp">إصدار أكواد تفعيل المناديب</span></div>' +
+          '<div class="demo-title" style="margin-top:12px">تجربة</div>' +
+          '<div class="demo-item" data-action="authDemo"><span class="dn">جرّب ببيانات جاهزة</span><span class="dp">عملاء محمد أمين · 82 عميل</span></div>' +
           '<div class="demo-item" data-action="resetAll"><span class="dn">مسح كل البيانات على الجهاز</span><span class="dp">لبداية نظيفة</span></div>' +
         '</div>' +
       '</div></div>';
@@ -135,42 +137,64 @@
   function renderAuthForm() {
     var box = document.getElementById('authForm');
     if (!box) return;
-    var isSignup = App.state.authMode === 'signup';
+    var mode = App.state.authMode;
     var areas = ['سموحة — الإسكندرية', 'سيدي بشر — الإسكندرية', 'العجمي — الإسكندرية', 'محرم بك — الإسكندرية',
       'المنتزه — الإسكندرية', 'العصافرة — الإسكندرية', 'المعادي — القاهرة', 'مدينة نصر — القاهرة',
       'الهرم — الجيزة', 'طنطا — الغربية', 'المنصورة — الدقهلية'];
 
-    if (!isSignup) {
+    if (mode === 'login') {
       box.innerHTML =
         '<form data-form="login" novalidate>' +
-          '<div class="field"><label for="loginPhone">رقم الموبايل</label>' +
-            '<input id="loginPhone" name="phone" type="tel" inputmode="numeric" autocomplete="username" placeholder="01xxxxxxxxx"></div>' +
-          '<div class="field"><label for="loginPin">كود الدخول</label>' +
-            '<input id="loginPin" name="pin" type="password" inputmode="numeric" maxlength="6" autocomplete="current-password" placeholder="••••"></div>' +
+          '<div class="field"><label for="loginUser">اسم المستخدم</label>' +
+            '<input id="loginUser" name="username" type="text" autocomplete="username" autocapitalize="none" placeholder="مثال: maamin"></div>' +
+          '<div class="field"><label for="loginPass">كلمة السر</label>' +
+            '<input id="loginPass" name="password" type="password" autocomplete="current-password" placeholder="••••••"></div>' +
           '<button class="btn block" type="submit" id="authBtn">دخول</button>' +
         '</form>' +
-        '<div style="text-align:center;margin-top:12px"><a href="#/signup" data-action="authSignup" class="small">حساب جديد لمندوب</a></div>';
-    } else {
+        '<div style="display:flex;justify-content:space-between;margin-top:12px">' +
+          '<a href="#/signup" data-action="authSignup" class="small">حساب جديد</a>' +
+          '<a href="#/recover" data-action="authRecover" class="small">نسيت كلمة السر؟</a>' +
+        '</div>';
+    } else if (mode === 'signup') {
       box.innerHTML =
         '<form data-form="signup" novalidate>' +
+          '<div class="field"><label for="suCode">كود التفعيل</label>' +
+            '<input id="suCode" name="code" type="text" autocapitalize="characters" placeholder="XXXX-XXXX" style="direction:ltr;text-align:center;letter-spacing:3px;font-weight:700">' +
+            '<div class="hint">الكود بيجي من صاحب الحساب، وبيتستخدم مرة واحدة. مفيش حساب من غيره.</div></div>' +
           '<div class="field"><label for="suName">اسمك</label>' +
-            '<input id="suName" name="name" type="text" autocomplete="name" placeholder="مثال: محمود سيد"></div>' +
+            '<input id="suName" name="name" type="text" autocomplete="name" placeholder="مثال: محمد أمين"></div>' +
+          '<div class="field"><label for="suUser">اسم المستخدم</label>' +
+            '<input id="suUser" name="username" type="text" autocomplete="username" autocapitalize="none" placeholder="حروف إنجليزي وأرقام"><div class="err">3–20 حرف إنجليزي أو أرقام.</div></div>' +
           '<div class="field"><label for="suPhone">رقم الموبايل</label>' +
-            '<input id="suPhone" name="phone" type="tel" inputmode="numeric" autocomplete="username" placeholder="01xxxxxxxxx"></div>' +
+            '<input id="suPhone" name="phone" type="tel" inputmode="numeric" placeholder="01xxxxxxxxx"></div>' +
           '<div class="field"><label for="suArea">مناطقك</label>' +
             '<div style="display:flex;gap:8px">' +
               '<input id="suArea" name="area" type="text" list="areaList" placeholder="اكتب اسم المنطقة">' +
               '<button type="button" class="btn sm" data-action="addArea">إضافة</button>' +
             '</div>' +
             '<datalist id="areaList">' + areas.map(function (a) { return '<option value="' + UI.esc(a) + '">'; }).join('') + '</datalist>' +
-            '<div class="chips" id="areaChips" style="margin-top:8px"></div>' +
-            '<div class="hint">لو بتغطي أكتر من منطقة، ضيف كل واحدة — وتقدر تفلتر على منطقة واحدة وقت الشغل.</div></div>' +
-          '<div class="field"><label for="suPin">كود الدخول (4–6 أرقام)</label>' +
-            '<input id="suPin" name="pin" type="password" inputmode="numeric" maxlength="6" placeholder="••••">' +
-            '<div class="hint">الكود ده اللي هتدخل بيه بعد كده، هو والرقم.</div></div>' +
+            '<div class="chips" id="areaChips" style="margin-top:8px"></div></div>' +
+          '<div class="field"><label for="suPass">كلمة السر (6 حروف على الأقل)</label>' +
+            '<input id="suPass" name="password" type="password" autocomplete="new-password" placeholder="••••••">' +
+            '<div class="hint">بتتخزن مشفّرة (PBKDF2-SHA256 مع ملح خاص بكل حساب) — مش نص صريح.</div></div>' +
+          '<div class="field"><label for="suPass2">تأكيد كلمة السر</label>' +
+            '<input id="suPass2" name="password2" type="password" autocomplete="new-password" placeholder="••••••"><div class="err">كلمتين السر مش متطابقين.</div></div>' +
           '<button class="btn block" type="submit" id="authBtn">إنشاء الحساب</button>' +
         '</form>' +
         '<div style="text-align:center;margin-top:12px"><a href="#/login" data-action="authLogin" class="small">عندي حساب — دخول</a></div>';
+    } else {
+      box.innerHTML =
+        '<form data-form="recover" novalidate>' +
+          '<div class="field"><label for="rcUser">اسم المستخدم</label>' +
+            '<input id="rcUser" name="username" type="text" autocapitalize="none"></div>' +
+          '<div class="field"><label for="rcCode">رمز الاسترجاع</label>' +
+            '<input id="rcCode" name="code" type="text" autocapitalize="characters" placeholder="XXXX-XXXX-XXXX">' +
+            '<div class="hint">الرمز اللي ظهرلك وقت إنشاء الحساب مرة واحدة. لو ضاع، مفيش استرجاع تاني.</div></div>' +
+          '<div class="field"><label for="rcPass">كلمة سر جديدة</label>' +
+            '<input id="rcPass" name="password" type="password" autocomplete="new-password"></div>' +
+          '<button class="btn block" type="submit" id="authBtn">تغيير كلمة السر</button>' +
+        '</form>' +
+        '<div style="text-align:center;margin-top:12px"><a href="#/login" data-action="authLogin" class="small">رجوع للدخول</a></div>';
     }
     renderAreaChips('areaChips', 'signupAreas', 'removeArea');
   }
@@ -182,7 +206,7 @@
       var day = res[0], list = res[1], outbox = res[2];
       App.state.outbox = outbox;
       App.cache.merchants = list;
-      var active = list.filter(function (m) { return m.balance !== 0; });
+      var active = list.slice();
 
       var rows = active.map(function (m) {
         return '<div class="row click" data-action="openMerchant" data-id="' + m.id + '" data-area="' + UI.esc(m.area) + '" data-q="' + UI.esc(m.name + ' ' + m.ownerName + ' ' + m.phone) + '">' +
@@ -194,7 +218,7 @@
       }).join('');
 
       var myAreas = App.user.areas || [];
-      var areaChips = '<div class="chips" style="margin-bottom:12px">' +
+      var areaChips = '<div class="chips chips-scroll" style="margin-bottom:12px">' +
         '<button type="button" class="chip' + (App.state.areaFilter ? '' : ' on') + '" data-area-filter="">كل المناطق</button>' +
         myAreas.map(function (a) {
           return '<button type="button" class="chip' + (App.state.areaFilter === a ? ' on' : '') + '" data-area-filter="' + UI.esc(a) + '">' + UI.esc(a) + '</button>';
@@ -209,14 +233,14 @@
           '<div class="flex-between" style="gap:10px">' +
             '<div><b class="small">' + UI.icon('alert', 12) + ' بياناتك على الجهاز ده بس</b>' +
               '<div class="tiny" style="color:#8a6508">مفيش سيرفر متوصل لسه — لو الجهاز ضاع أو اتمسح، الشغل بيضيع معاه. اعمل نسخة بضغطة.</div></div>' +
-            '<button class="btn xs gold" data-action="backupJson">تصدير كل البيانات</button>' +
+            '<button class="btn xs ghost" data-action="backupJson">تصدير</button>' +
           '</div>' +
         '</div>';
 
       var body =
         '<div class="page-head"><div><div class="page-title">تحصيل</div>' +
           '<div class="page-sub">' + UI.dateFull(API.today()) + ' · ' + netChip + '</div></div>' +
-          '<button class="btn sm" data-action="openAddMerchant">' + UI.icon('plus', 14) + ' تاجر</button></div>' +
+          '<button class="btn sm" data-action="openAddMerchant">' + UI.icon('plus', 14) + ' عميل</button></div>' +
 
         localBanner +
 
@@ -226,19 +250,19 @@
           '<div class="foot">' +
             '<div><span>افتتاحية اليوم</span><b class="num">' + UI.money(day.opening) + '</b></div>' +
             '<div><span>محصّل النهاردة</span><b class="num">' + UI.money(day.collected) + '</b></div>' +
-            '<div><span>المرتجعات</span><b class="num">' + UI.money(day.balanceTotal) + '</b></div>' +
+            '<div><span>مرتجع</span><b class="num">' + UI.money(day.balanceTotal) + '</b></div>' +
           '</div>' +
         '</div>' +
 
         (day.overage > 0
           ? '<div class="card tight" style="border-color:#f6c9c4;background:var(--danger-soft);margin-bottom:14px">' +
             '<div class="small" style="color:var(--danger);font-weight:700">زيادة تحصيل: <span class="num">' + UI.money(day.overage) + '</span> ج.م</div>' +
-            '<div class="tiny" style="color:var(--danger)">فيه تاجر اتحصّل منه أكتر من اللي اتبعتله — موجود في القائمة تحت.</div></div>'
+            '<div class="tiny" style="color:var(--danger)">فيه عميل اتحصّل منه أكتر من اللي اتبعتله — موجود في القائمة تحت.</div></div>'
           : '') +
 
         (list.length
           ? '<div class="card">' +
-              '<div class="card-head"><div class="card-title">تجاري</div>' +
+              '<div class="card-head"><div class="card-title">عملاء</div>' +
                 '<span class="badge">' + active.length + ' عليهم حركة</span></div>' +
               (list.length > 4 ? '<div class="field" style="margin-bottom:12px"><input type="search" data-filter="merchants" placeholder="ابحث باسم العميل أو الفون"></div>' : '') +
               areaChips +
@@ -253,14 +277,14 @@
               '<div style="margin-top:10px"><a class="small" href="#/import">أو استورد قائمة تجار من ملف قديم</a></div>') + '</div>') +
 
         '<div class="card tight"><div class="flex-between">' +
-          '<span class="small muted">' + list.length + ' عميل · ' + day.merchantsWithBalance + ' عليهم مرتجعات</span>' +
+          '<span class="small muted">' + list.length + ' عميل · ' + day.merchantsWithBalance + ' عليهم مرتجع</span>' +
           '<a class="small" href="#/merchants">كل التجار</a></div></div>';
 
       document.getElementById('app').innerHTML = shell(body, { active: 'collect' });
     });
   };
 
-  /* --------------------------------------------------------- تاب تجاري */
+  /* --------------------------------------------------------- تاب عملاء */
 
   Views.merchants = function () {
     return API.listMerchants({}).then(function (list) {
@@ -291,10 +315,10 @@
       }).join('');
 
       var body =
-        '<div class="page-head"><div><div class="page-title">تجاري</div>' +
+        '<div class="page-head"><div><div class="page-title">عملاء</div>' +
           '<div class="page-sub">' + list.length + ' عميل · ' + UI.money(list.reduce(function (s, m) { return s + Math.max(0, m.balance); }, 0)) + ' ج.م مرتجعات</div></div>' +
           '<div class="btn-row"><a class="btn ghost sm" href="#/import">استيراد</a>' +
-          '<button class="btn sm" data-action="openAddMerchant">' + UI.icon('plus', 14) + ' تاجر</button></div></div>' +
+          '<button class="btn sm" data-action="openAddMerchant">' + UI.icon('plus', 14) + ' عميل</button></div></div>' +
 
         '<div class="card">' +
           '<div class="field" style="margin-bottom:4px"><input type="search" data-filter="merchants" placeholder="ابحث باسم العميل أو الفون"></div>' +
@@ -315,7 +339,7 @@
         var isRet = x.type === 'ret';
         return '<div class="row">' +
           '<div class="avatar" style="' + (isSend ? 'background:#eef2f7;color:#40546d' : (isRet ? 'background:#fdf3dc;color:#8a6508' : '')) + '">' +
-            (isSend ? '↗' : (isRet ? '↩' : '↘')) + '</div>' +
+            UI.icon(isSend ? 'out' : (isRet ? 'ret' : 'in'), 18) + '</div>' +
           '<div class="body">' +
             '<div class="title"><span class="num">' + UI.money(x.amount) + '</span> ج.م ' +
               (isSend ? '<span class="badge">بعت</span>' : (x.type === 'ret' ? '<span class="badge warn">مرتجع</span>' : UI.methodBadge(x.method))) + '</div>' +
@@ -351,7 +375,7 @@
         '</div>' +
 
         '<div class="card">' +
-          '<div class="card-head"><div class="card-title">بيانات التاجر</div>' +
+          '<div class="card-head"><div class="card-title">بيانات العميل</div>' +
             '<button class="btn xs ghost" data-action="openEditMerchant" data-id="' + m.id + '">تعديل</button></div>' +
           '<div class="stack-8 small">' +
             '<div class="flex-between"><span class="muted">صاحب المحل</span><b>' + UI.esc(m.ownerName || '—') + '</b></div>' +
@@ -494,7 +518,7 @@
     }
     if (box) box.classList.toggle('hidden', !over);
     if (over && txt) {
-      txt.innerHTML = 'المبلغ أكبر من رصيد التاجر (' + UI.money(bal) + ' ج.م) بـ ' +
+      txt.innerHTML = 'المبلغ أكبر من رصيد العميل (' + UI.money(bal) + ' ج.م) بـ ' +
         '<span class="num">' + UI.money(v - bal) + '</span> ج.م. لو الرقم غلط عدّله، ولو صح أكّده تحت.';
     }
     if (btn) btn.disabled = !!(over && chk && !chk.checked);
@@ -516,7 +540,7 @@
         '<datalist id="repAreaList">' + ((App.user && App.user.areas) || []).map(function (a) {
           return '<option value="' + UI.esc(a) + '">';
         }).join('') + '</datalist>' +
-        '<div class="hint">التاجر بيتبع منطقة واحدة — اختار من مناطقك أو اكتب منطقة جديدة.</div></div>' +
+        '<div class="hint">العميل بيتبع منطقة واحدة — اختار من مناطقك أو اكتب منطقة جديدة.</div></div>' +
       (m.id ? '' :
         '<div class="field"><label for="mfOpening">الرصيد اللي عليه حاليًا (بعتله كام)</label>' +
           '<div class="amount-input"><input id="mfOpening" name="openingBalance" type="number" inputmode="decimal" step="0.01" min="0" value="0"><span class="cur">ج.م</span></div>' +
@@ -540,8 +564,12 @@
           '<button type="button" class="btn sm" data-action="addProfileArea">إضافة</button>' +
         '</div>' +
         '<div class="chips" id="profileAreaChips" style="margin-top:8px"></div></div>' +
-      '<div class="field"><label for="pfPin">كود دخول جديد (اتركه فاضي لو مش عايز تغيّره)</label>' +
-        '<input id="pfPin" name="pin" type="password" inputmode="numeric" maxlength="6" placeholder="••••"></div>' +
+      '<div class="field"><label>اسم المستخدم (للدخول)</label>' +
+        '<input type="text" value="' + UI.esc(me.username || '') + '" readonly style="background:#f6f8fb"></div>' +
+      '<div class="field"><label for="pfCur">كلمة السر الحالية</label>' +
+        '<input id="pfCur" name="current" type="password" autocomplete="current-password" placeholder="••••••"></div>' +
+      '<div class="field"><label for="pfNew">كلمة سر جديدة (اتركها فاضية لو مش عايز تغيّرها)</label>' +
+        '<input id="pfNew" name="newpass" type="password" autocomplete="new-password" placeholder="••••••"></div>' +
       '<div class="field"><label>الموبايل (الدخول)</label>' +
         '<input type="text" value="' + UI.esc(me.phone) + '" readonly style="background:#f6f8fb"></div>' +
       '<button class="btn block" type="submit">حفظ</button></form>' +
@@ -561,6 +589,8 @@
 
   Actions.authLogin = function () { location.hash = '#/login'; };
   Actions.authSignup = function () { location.hash = '#/signup'; };
+  Actions.authRecover = function () { location.hash = '#/recover'; };
+  Actions.ownerEntry = function () { location.hash = App.ownerExists ? '#/owner/login' : '#/owner/setup'; };
 
   Actions.authDemo = function () {
     API.demoLogin().then(function (u) {
@@ -649,12 +679,12 @@
   };
 
   Actions.openAddMerchant = function () {
-    UI.openSheet({ title: 'تاجر جديد', sub: 'بيظهر في قائمتك انت بس', body: merchantForm({}) });
+    UI.openSheet({ title: 'عميل جديد', sub: 'بيظهر في قائمتك انت بس', body: merchantForm({}) });
   };
 
   Actions.openEditMerchant = function (el) {
     API.getMerchant(el.getAttribute('data-id')).then(function (m) {
-      UI.openSheet({ title: 'تعديل بيانات التاجر', body: merchantForm(m) });
+      UI.openSheet({ title: 'تعديل بيانات العميل', body: merchantForm(m) });
     }).catch(function (err) { UI.toast(err.message, true); });
   };
 
@@ -662,13 +692,13 @@
     var btn = document.getElementById('authBtn');
     var err = document.getElementById('authErr');
     err.classList.remove('show');
-    if (!form.phone.value || !form.pin.value) {
-      err.textContent = 'اكتب الرقم والكود.';
+    if (!form.username.value || !form.password.value) {
+      err.textContent = 'اكتب اسم المستخدم وكلمة السر.';
       err.classList.add('show');
       return;
     }
     btn.disabled = true; btn.textContent = 'بيدخل...';
-    API.login(form.phone.value, form.pin.value).then(function (u) {
+    API.login(form.username.value, form.password.value).then(function (u) {
       App.user = u;
       App.state.dayDate = null;
       App.state.reportDate = null;
@@ -685,19 +715,34 @@
     var btn = document.getElementById('authBtn');
     var err = document.getElementById('authErr');
     err.classList.remove('show');
+    if (form.password.value !== form.password2.value) {
+      form.querySelector('#suPass2').closest('.field').classList.add('invalid');
+      return;
+    }
     btn.disabled = true; btn.textContent = 'بيتحفظ...';
     API.signup({
-      name: form.name.value, phone: form.phone.value,
+      code: form.code.value,
+      name: form.name.value,
+      username: form.username.value,
+      phone: form.phone.value,
       areas: (App.state.signupAreas || []).concat((form.area.value || '').trim() ? [form.area.value.trim()] : []),
-      pin: form.pin.value
+      password: form.password.value
     }).then(function (u) {
       App.user = u;
       App.state.signupAreas = [];
-      App.state.dayDate = null;
-      App.state.reportDate = null;
+      var code = u.recoveryCode;
       location.hash = '#/collect';
       render();
-      UI.toast('أهلًا ' + u.name + ' — ابدأ بإضافة أول تاجر');
+      UI.openSheet({
+        title: 'رمز الاسترجاع بتاعك',
+        sub: 'هيظهر مرة واحدة بس — صوّره أو انسخه',
+        body: '<div class="card tight" style="text-align:center;margin-bottom:12px">' +
+            '<div class="tiny muted">لو نسيت كلمة السر، ده الطريق الوحيد لاسترجاع حسابك</div>' +
+            '<div style="font-size:23px;font-weight:800;letter-spacing:2px;direction:ltr;margin-top:8px">' + UI.esc(code) + '</div></div>' +
+          '<textarea id="recText" readonly style="min-height:56px;font-size:13px">' + UI.esc(code) + '</textarea>' +
+          '<button class="btn block" style="margin-top:10px" data-action="copyRecovery">نسخ الرمز</button>' +
+          '<div class="hint" style="text-align:center">مفيش SMS في التطبيق ده، فالرمز هو بديلها — ومخزّن مشفّر على الجهاز.</div>'
+      });
     }).catch(function (e2) {
       btn.disabled = false; btn.textContent = 'إنشاء الحساب';
       err.textContent = e2.message;
@@ -705,16 +750,48 @@
     });
   };
 
+  Actions.copyRecovery = function () {
+    var t = document.getElementById('recText');
+    if (!t) return;
+    t.select();
+    try { document.execCommand('copy'); } catch (e) { /* ignore */ }
+    if (navigator.clipboard) navigator.clipboard.writeText(t.value).catch(function () { });
+    UI.toast('اتنسخ رمز الاسترجاع');
+  };
+
+  Actions.submit_recover = function (form) {
+    var btn = document.getElementById('authBtn');
+    var err = document.getElementById('authErr');
+    err.classList.remove('show');
+    btn.disabled = true; btn.textContent = 'بيتحقق...';
+    API.recover({ username: form.username.value, code: form.code.value, password: form.password.value })
+      .then(function () {
+        location.hash = '#/login';
+        UI.toast('اتغيرت كلمة السر — ادخل بيها');
+      }).catch(function (e2) {
+        btn.disabled = false; btn.textContent = 'تغيير كلمة السر';
+        err.textContent = e2.message;
+        err.classList.add('show');
+      });
+  };
+
   Actions.submit_profile = function (form) {
     var btn = form.querySelector('button[type="submit"]');
     btn.disabled = true;
-    API.updateProfile({ name: form.name.value, areas: App.state.profileAreas, pin: form.pin.value })
+    var done = function (u) {
+      App.user = u;
+      UI.closeSheet();
+      UI.toast('تم حفظ البيانات');
+      render();
+    };
+    API.updateProfile({ name: form.name.value, areas: App.state.profileAreas })
       .then(function (u) {
         App.user = u;
-        UI.closeSheet();
-        UI.toast('تم حفظ البيانات');
-        render();
-      }).catch(function (err) {
+        if (form.newpass && form.newpass.value) {
+          return API.changePassword({ current: form.current.value, password: form.newpass.value }).then(function () { return u; });
+        }
+        return u;
+      }).then(done).catch(function (err) {
         btn.disabled = false;
         UI.toast(err.message, true);
       });
@@ -866,8 +943,18 @@
 
   function render() {
     var p = parts();
+
     if (!App.user) {
+      if (p[0] === 'owner') {
+        if (p[1] === 'setup') return Views.ownerSetup();
+        if (App.owner) return Views.owner();
+        return Views.ownerLogin();
+      }
+      // شاشات الدخول والتسجيل متاحة دايمًا، حتى لو فيه جلسة مالك مفتوحة
+      var authRoutes = ['signup', 'login', 'recover'];
+      if (App.owner && authRoutes.indexOf(p[0]) === -1) { location.replace('#/owner'); return; }
       if (p[0] === 'signup') Views.welcome('signup');
+      else if (p[0] === 'recover') Views.welcome('recover');
       else Views.welcome('login');
       return;
     }
@@ -879,8 +966,10 @@
   }
 
   function boot() {
-    API.currentUser().then(function (u) {
-      App.user = u;
+    Promise.all([API.ownerExists(), API.ownerCurrent(), API.currentUser()]).then(function (res) {
+      App.ownerExists = res[0];
+      App.owner = res[1];
+      App.user = res[2];
       App.state.today = API.today();
       window.addEventListener('hashchange', render);
       render();
@@ -899,8 +988,9 @@
         if (!App.user) return;
         if (App.state.today === API.today()) return;
         App.state.today = API.today();
-        API.currentUser().then(function (fresh) {
-          App.user = fresh;
+        Promise.all([API.ownerCurrent(), API.currentUser()]).then(function (r2) {
+          App.owner = r2[0];
+          App.user = r2[1];
           App.state.dayDate = null;
           App.state.reportDate = null;
           render();
@@ -912,7 +1002,46 @@
     });
   }
 
+  global.render = render;
   global.AppRouter = { render: render, boot: boot, go: go, shell: shell, backLink: backLink, emptyState: emptyState, areasLabel: areasLabel };
+  /* ------------------------------------------------------- تطبيق مثبّت */
+
+  function showUpdateBar(worker) {
+    if (document.getElementById('updateBar')) return;
+    var bar = document.createElement('div');
+    bar.id = 'updateBar';
+    bar.className = 'update-bar';
+    bar.innerHTML = '<span>فيه نسخة جديدة جاهزة</span><button type="button">تحديث</button>';
+    bar.querySelector('button').addEventListener('click', function () {
+      worker.postMessage('SKIP_WAITING');
+      bar.remove();
+    });
+    document.body.appendChild(bar);
+  }
+
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', function () {
+      navigator.serviceWorker.register('sw.js').then(function (reg) {
+        reg.addEventListener('updatefound', function () {
+          var nw = reg.installing;
+          if (!nw) return;
+          nw.addEventListener('statechange', function () {
+            if (nw.state === 'installed' && navigator.serviceWorker.controller) showUpdateBar(nw);
+          });
+        });
+      }).catch(function () { /* مش مشكلة لو المتصفح مش مدعّم */ });
+
+      // أول تثبيت مش محتاج reload — بس التحديث الفعلي بعد ما يكون فيه controller
+      var hadController = !!navigator.serviceWorker.controller;
+      var reloading = false;
+      navigator.serviceWorker.addEventListener('controllerchange', function () {
+        if (!hadController || reloading) return;
+        reloading = true;
+        location.reload();
+      });
+    });
+  }
+
   document.addEventListener('DOMContentLoaded', boot);
   if (document.readyState !== 'loading') boot();
 })(window);
