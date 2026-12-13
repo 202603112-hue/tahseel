@@ -1,7 +1,7 @@
 /* تحصيل — service worker
    بيخزن هيكل التطبيق وملفاته عشان يفتح بدون نت، وبيستنى إذن الصفحة
    قبل ما ياخد مكان النسخة القديمة (عشان مفيش تحديث في السكوت). */
-var CACHE = 'tahseel-2026-12-14';
+var CACHE = 'tahseel-2026-12-14b';
 var ASSETS = [
   './',
   './index.html',
@@ -14,11 +14,17 @@ var ASSETS = [
   './assets/js/report.js',
   './assets/js/history.js',
   './assets/js/import.js',
-  './assets/icons/icon.svg'
+  './assets/js/owner.js',
+  './assets/icons/icon.svg',
 ];
 
+// بنخزّن كل ملف لوحده: ملف ناقص واحد ما يكسرش تثبيت الـ service worker كله
 self.addEventListener('install', function (e) {
-  e.waitUntil(caches.open(CACHE).then(function (c) { return c.addAll(ASSETS); }));
+  e.waitUntil(caches.open(CACHE).then(function (c) {
+    return Promise.all(ASSETS.map(function (url) {
+      return c.add(new Request(url, { cache: 'reload' })).catch(function () { return null; });
+    }));
+  }));
 });
 
 self.addEventListener('activate', function (e) {
