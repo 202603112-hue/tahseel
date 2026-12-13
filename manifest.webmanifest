@@ -1,0 +1,19 @@
+{
+  "name": "تحصيل — دفتر تحصيل المندوب",
+  "short_name": "تحصيل",
+  "description": "تحصيل العملاء: بعت كام، حصلت كام، مرتجع، كشف يومي وطباعة A4.",
+  "lang": "ar",
+  "dir": "rtl",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "portrait",
+  "background_color": "#052620",
+  "theme_color": "#0a4a3c",
+  "categories": ["business", "finance", "productivity"],
+  "icons": [
+    { "src": "assets/icons/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "assets/icons/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "maskable" }
+  ]
+}
