@@ -284,6 +284,7 @@
   }
 
   Actions.impConfirm = function () {
+    if (!writable()) return;
     var st = imp();
     var items = st.preview.map(function (r) {
       return { name: r.name, ownerName: r.ownerName, phone: r.phone, area: r.area, balance: r.balance, mode: r.mode };
