@@ -23,15 +23,17 @@
 | `areas` | المناطق: `name`، `created_by` (المندوب اللي عملها). |
 | `rep_areas` | مين بيغطي إيه: `rep_id` + `area_id`. |
 | `clients` | المحلات: `shop_name`، `owner_name`، `phone`، `area_id`، `created_by`، `note`، `is_active`. |
-| `movements` | الدفتر: `type` (sent / collected / returned)، `amount`، `method` (cash / fawry / wallet)، `note`، `receipt_path`، `occurred_at`، `created_at`، `synced_at`، `day`. |
+| `movements` | الدفتر: `type` (sent / collected / returned)، `amount`، `method` (cash / fawry / wallet / transfer / goods)، `note`، `receipt_path`، `occurred_at`، `created_at`، `synced_at`، `day`. |
 | `days` | يوم كل مندوب: `day`، `opening_balance` (بيكتبه بنفسه)، `closed_at`، `note`. صف واحد لكل مندوب في اليوم. |
 | `handovers` | التسليمات للشركة: `amount`، `note`، `handed_at`، `day`. |
 
 الكلمات اللي في التطبيق: **بعت** = `sent`، **حصلت** = `collected`، **مرتجع** = `returned`.
 
+طرق الحركة المسموحة: `cash` (كاش)، `fawry` (فوري)، `wallet` (محفظة)، `transfer` (تحويل)، `goods` (بضاعة). أي قيمة تانية بترفض من قاعدة البيانات.
+
 ## الأرصدة بتتحسب إزاي
 
-- **رصيد العميل** = مجموع `sent` − مجموع `collected`. المرتجع (`returned`) بيتسجل لوحده ومش بيدخل في الرصيد.
+- **رصيد العميل** = مجموع `sent` − مجموع `collected` − مجموع `returned` (بعت − حصلت − المرتجع).
 - **الكاش اللي مع المندوب في اليوم** = الرصيد الافتتاحي + اللي حصّله كاش − التسليمات.
 - التحصيل بفوري أو محفظة بيتحسب في `collected_total` بس، ومش بيدخل في الكاش اللي معاه لأن الفلوس مش في إيده.
 - التقارير جاهزة كـ views: `client_balances` و `rep_day_summary` (بيحترموا نفس الصلاحيات، يعني كل مندوب بيشوف اللي يخصه).
@@ -95,6 +97,29 @@ select public.redeem_access_code('THS-XXXX-XXXX');
 ## دفتر محمد أمين
 
 الـ 12 منطقة والـ 82 عميل بتوعه بيتحملوا مرة واحدة بحسابه هو، من ملف `003_seed_mohamed_amin.sql` (بيحتاج UUID بتاعه واللستة نفسها). مفيش أي منطقة أو عميل مشترك بين المندوبين، وكل مندوب جديد بيبدأ من الصفر.
+
+## تحميل دفتر مندوب من التطبيق
+
+بدل ما التحميل يحتاج SQL، فيه دالة بيستخدمها التطبيق:
+
+```js
+const { data, error } = await supabase.rpc('load_client_book', {
+  p_rep: '<rep-uuid>',
+  p_book: {
+    areas: [
+      { name: 'البكاتوشي', clients: [ { shop_name: 'أبو عبده' }, { shop_name: 'قاصد كريم', phone: '01...' } ] },
+      { name: 'الـ 500',   clients: [ { shop_name: 'محمصة الريان' } ] }
+    ]
+  }
+});
+// data = { ok, rep_id, areas, clients }
+```
+
+- التوقيع: `load_client_book(p_rep uuid, p_book jsonb) returns jsonb`.
+- بتشتغل لصاحب الشركة بس (`is_owner` بتتحقق جوّه الدالة)، وبتنشئ المناطق باسم المندوب، وبتضيفها له في `rep_areas`، وبتنشئ العملاء تابعين للمنطقة الصح وبـ `created_by` = المندوب.
+- **مفيش تحميل مكرر:** لو المندوب عنده أي منطقة أو عميل بالفعل، الدالة بترفض برسالة «دفتر المندوب ده فيه بيانات بالفعل — مينفعش يتحمّل مرتين». فالدبل تاب مابيعملش ٨٢ عميل مكرر.
+- كل ده في معاملة واحدة: يا إما كله يتحمّل يا إما مفيش حاجة.
+- الحقول الفاضية (`owner_name` / `phone`) بتتسجل null، مش نص فاضي.
 
 ## إزاي يتعمل حساب مندوب (من غير لوحة Supabase)
 
