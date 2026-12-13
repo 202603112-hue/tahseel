@@ -17,9 +17,9 @@
 (function (global) {
   'use strict';
 
-  var DB_KEY = 'tahseel.db.v4';
-  var SESSION_KEY = 'tahseel.session.v4';
-  var VERSION = 4;
+  var DB_KEY = 'tahseel.db.v6';
+  var SESSION_KEY = 'tahseel.session.v6';
+  var VERSION = 6;
   var NETWORK_DELAY = 120;
   var TZ = 'Africa/Cairo';
 
@@ -102,6 +102,54 @@
     return { online: isOnline(), pending: pending };
   }
 
+  /* --------------------------------------------------- كلمات السر (PBKDF2) */
+
+  var PBKDF2_ITERATIONS = 210000;
+
+  function b64(buf) {
+    var bytes = new Uint8Array(buf), bin = '';
+    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+
+  function unb64(str) {
+    var bin = atob(str), out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function randomSalt() {
+    var a = new Uint8Array(16);
+    crypto.getRandomValues(a);
+    return b64(a);
+  }
+
+  function newRecoveryCode() {
+    var a = new Uint8Array(9);
+    crypto.getRandomValues(a);
+    var s = b64(a).replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 12);
+    return s.match(/.{1,4}/g).join('-');
+  }
+
+  function hashSecret(secret, saltB64, iterations) {
+    var enc = new TextEncoder();
+    return crypto.subtle.importKey('raw', enc.encode(String(secret)), 'PBKDF2', false, ['deriveBits'])
+      .then(function (key) {
+        return crypto.subtle.deriveBits({
+          name: 'PBKDF2', salt: unb64(saltB64),
+          iterations: iterations || PBKDF2_ITERATIONS, hash: 'SHA-256'
+        }, key, 256);
+      })
+      .then(function (bits) { return b64(bits); });
+  }
+
+  function sameSecret(a, b) {
+    if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+    return diff === 0;
+  }
+
   /* --------------------------------------------------------- التخزين */
 
   function readDb() {
@@ -123,23 +171,38 @@
   function db() {
     var d = readDb();
     if (!d || d.version !== VERSION) {
-      d = { version: VERSION, users: [], merchants: [], movements: [], handovers: [], days: [], createdAt: new Date().toISOString() };
+      d = { version: VERSION, owner: null, codes: [], users: [], merchants: [], movements: [], handovers: [], days: [], createdAt: new Date().toISOString() };
       writeDb(d);
     }
     if (!d.days) d.days = [];
     if (!d.movements) d.movements = [];
+    if (!d.codes) d.codes = [];
+    if (d.owner === undefined) d.owner = null;
     return d;
   }
 
   /* --------------------------------------------------------- الجلسة */
 
-  function sessionUserId() {
-    try { return localStorage.getItem(SESSION_KEY); } catch (e) { return null; }
+  // الجلسة بتخلص مع بداية يوم جديد (نص ليل القاهرة) — نفس حدود كشف اليوم
+  function sessionRaw() {
+    try {
+      var raw = localStorage.getItem(SESSION_KEY);
+      if (!raw) return null;
+      var s = JSON.parse(raw);
+      if (!s || !s.kind || !s.id) return null;
+      if (s.day !== localDate()) { localStorage.removeItem(SESSION_KEY); return null; }
+      return s;
+    } catch (e) { return null; }
   }
 
-  function setSession(id) {
+  function sessionUserId() {
+    var s = sessionRaw();
+    return s && s.kind === 'rep' ? s.id : null;
+  }
+
+  function setSession(kind, id) {
     try {
-      if (id) localStorage.setItem(SESSION_KEY, id);
+      if (kind && id) localStorage.setItem(SESSION_KEY, JSON.stringify({ kind: kind, id: id, day: localDate() }));
       else localStorage.removeItem(SESSION_KEY);
     } catch (e) { /* ignore */ }
   }
@@ -361,33 +424,6 @@
 
   /* ----------------------------------------------------- بيانات تجريبية */
 
-  function seedDemo(dbRef) {
-    var today = localDate();
-    var seed = global.MO_AMIN_SEED || [];
-    var seedAreas = Array.isArray(seed) ? seed : (seed.areas || []);
-
-    var user = {
-      id: 'u_demo', name: 'محمد أمين', phone: '01000000001', pin: '1234',
-      areas: seedAreas.map(function (a) { return a.name; }),
-      createdAt: addDays(today, -60), isDemo: true
-    };
-    dbRef.users.push(user);
-
-    var n = 0;
-    seedAreas.forEach(function (area) {
-      (area.merchants || []).forEach(function (name) {
-        n++;
-        dbRef.merchants.push({
-          id: 'm_' + pad(n), repId: user.id, name: name,
-          ownerName: '', phone: '', area: area.name, notes: '',
-          createdAt: addDays(today, -60)
-        });
-      });
-    });
-
-    return user;
-  }
-
   /* ------------------------------------------------------------- الـ API */
 
   var API = {
@@ -395,55 +431,163 @@
     /* --- الحساب والجلسة --- */
 
     signup: function (payload) {
-      return wait(360).then(function () {
+      return wait(80).then(function () {
         var d = db();
+        var codeStr = String(payload.code || '').trim().toUpperCase();
+        if (!codeStr) fail('code_required', 'لازم كود التفعيل اللي اداهالك صاحب الحساب.');
+        var code = d.codes.filter(function (c) { return c.code === codeStr; })[0];
+        if (!code) fail('code_invalid', 'كود التفعيل مش موجود.');
+        if (code.revokedAt) fail('code_revoked', 'الكود ده اتلغى.');
+        if (code.usedAt) fail('code_used', 'الكود ده استُخدم قبل كده.');
+        if (code.expiresAt && code.expiresAt < new Date().toISOString()) fail('code_expired', 'صلاحية الكود خلصت — اطلب كود جديد.');
         var name = String(payload.name || '').trim();
+        var username = String(payload.username || '').trim().toLowerCase();
         var phone = digits(payload.phone);
+        var password = String(payload.password || '');
         var areas = (Array.isArray(payload.areas) ? payload.areas : String(payload.areas || payload.area || '').split(','))
           .map(function (a) { return String(a || '').trim(); })
           .filter(function (a, i, arr) { return a && arr.indexOf(a) === i; });
-        var pin = String(payload.pin || '').trim();
 
         if (name.length < 3) fail('invalid', 'اكتب اسمك بالكامل.');
+        if (!/^[a-z0-9._-]{3,20}$/.test(username)) fail('invalid', 'اسم المستخدم 3–20 حرف إنجليزي أو أرقام (ونقطة أو شرطة).');
         if (phone.length !== 11) fail('invalid', 'رقم الموبايل لازم 11 رقم.');
+        if (password.length < 6) fail('invalid', 'كلمة السر 6 حروف على الأقل.');
         if (!areas.length) fail('invalid', 'ضيف منطقة واحدة على الأقل.');
-        if (!/^\d{4,6}$/.test(pin)) fail('invalid', 'كود الدخول من 4 لـ 6 أرقام.');
+        if (d.users.some(function (u) { return u.username === username; })) {
+          fail('duplicate', 'اسم المستخدم ده محجوز على الجهاز.');
+        }
         if (d.users.some(function (u) { return digits(u.phone) === phone; })) {
-          fail('duplicate', 'فيه حساب بالرقم ده على الجهاز. سجل الدخول بدل ما تعمل حساب جديد.');
+          fail('duplicate', 'فيه حساب بالرقم ده على الجهاز.');
         }
 
-        var user = { id: uid('u'), name: name, phone: phone, areas: areas, pin: pin, createdAt: localDate(), isDemo: false };
+        var salt = randomSalt();
+        var recCode = newRecoveryCode();
+        var recSalt = randomSalt();
+        var user = {
+          id: uid('u'), name: name, username: username, phone: phone, areas: areas,
+          salt: salt, iterations: PBKDF2_ITERATIONS, passHash: null,
+          recSalt: recSalt, recHash: null,
+          createdAt: localDate(), isDemo: false
+        };
         d.users.push(user);
-        writeDb(d);
-        setSession(user.id);
-        return clone(user);
+        return hashSecret(password, salt, PBKDF2_ITERATIONS).then(function (h) {
+          user.passHash = h;
+          return hashSecret(recCode, recSalt, 60000);
+        }).then(function (rh) {
+          user.recHash = rh;
+          code.usedAt = new Date().toISOString();
+          code.usedBy = user.id;
+          code.usedByName = user.name;
+          writeDb(d);
+          setSession('rep', user.id);
+          var out = clone(user);
+          delete out.passHash; delete out.salt; delete out.recHash; delete out.recSalt;
+          out.recoveryCode = recCode;
+          return out;
+        });
       });
     },
 
-    login: function (phone, pin) {
-      return wait(300).then(function () {
+    login: function (username, password) {
+      return wait(120).then(function () {
         var d = db();
-        var p = digits(phone);
-        var u = d.users.filter(function (x) { return digits(x.phone) === p; })[0];
-        if (!u) fail('not_found', 'مفيش حساب بالرقم ده على الجهاز.');
-        if (String(u.pin) !== String(pin || '').trim()) fail('bad_pin', 'كود الدخول غلط.');
-        setSession(u.id);
-        return clone(u);
+        var uname = String(username || '').trim().toLowerCase();
+        var u = d.users.filter(function (x) { return x.username === uname; })[0];
+        if (!u) fail('not_found', 'مفيش حساب باسم المستخدم ده على الجهاز.');
+        return hashSecret(password, u.salt, u.iterations).then(function (h) {
+          if (!sameSecret(h, u.passHash)) fail('bad_password', 'كلمة السر غلط.');
+          setSession('rep', u.id);
+          var out = clone(u);
+          delete out.passHash; delete out.salt; delete out.recHash; delete out.recSalt;
+          return out;
+        });
+      });
+    },
+
+    recover: function (payload) {
+      return wait(150).then(function () {
+        var d = db();
+        var uname = String(payload.username || '').trim().toLowerCase();
+        var u = d.users.filter(function (x) { return x.username === uname; })[0];
+        if (!u) fail('not_found', 'مفيش حساب باسم المستخدم ده.');
+        if (!u.recHash) fail('unsupported', 'الحساب ده مش مفعّل عليه رمز استرجاع.');
+        var code = String(payload.code || '').trim().toUpperCase();
+        var password = String(payload.password || '');
+        if (password.length < 6) fail('invalid', 'كلمة السر الجديدة 6 حروف على الأقل.');
+        return hashSecret(code, u.recSalt, 60000).then(function (h) {
+          if (!sameSecret(h, u.recHash)) fail('bad_code', 'رمز الاسترجاع غلط.');
+          var salt = randomSalt();
+          u.salt = salt;
+          u.iterations = PBKDF2_ITERATIONS;
+          return hashSecret(password, salt, PBKDF2_ITERATIONS).then(function (nh) {
+            u.passHash = nh;
+            writeDb(d);
+            return true;
+          });
+        });
+      });
+    },
+
+    changePassword: function (payload) {
+      return wait(150).then(function () {
+        var d = db();
+        var me = requireUser(d);
+        var u = d.users.filter(function (x) { return x.id === me.id; })[0];
+        if (String(payload.password || '').length < 6) fail('invalid', 'كلمة السر الجديدة 6 حروف على الأقل.');
+        return hashSecret(String(payload.current || ''), u.salt, u.iterations).then(function (h) {
+          if (!sameSecret(h, u.passHash)) fail('bad_password', 'كلمة السر الحالية غلط.');
+          var salt = randomSalt();
+          return hashSecret(String(payload.password), salt, PBKDF2_ITERATIONS).then(function (nh) {
+            u.salt = salt;
+            u.passHash = nh;
+            u.iterations = PBKDF2_ITERATIONS;
+            writeDb(d);
+            return true;
+          });
+        });
       });
     },
 
     demoLogin: function () {
-      return wait(320).then(function () {
+      return wait(80).then(function () {
         var d = db();
         var u = d.users.filter(function (x) { return x.isDemo; })[0];
-        if (!u) { u = seedDemo(d); writeDb(d); }
-        setSession(u.id);
-        return clone(u);
+        if (!u) {
+          var seed = global.MO_AMIN_SEED || [];
+          var seedAreas = Array.isArray(seed) ? seed : (seed.areas || []);
+          u = {
+            id: 'u_demo', name: 'محمد أمين', username: 'demo', phone: '01000000001',
+            areas: seedAreas.map(function (a) { return a.name; }),
+            salt: randomSalt(), iterations: PBKDF2_ITERATIONS, passHash: null,
+            recSalt: randomSalt(), recHash: null,
+            createdAt: addDays(localDate(), -60), isDemo: true
+          };
+          d.users.push(u);
+          var n = 0;
+          seedAreas.forEach(function (area) {
+            (area.merchants || []).forEach(function (name) {
+              n++;
+              d.merchants.push({
+                id: 'm_' + pad(n), repId: u.id, name: name, ownerName: '', phone: '',
+                area: area.name, notes: '', createdAt: addDays(localDate(), -60)
+              });
+            });
+          });
+          writeDb(d);
+        }
+        setSession('rep', u.id);
+        var out = clone(u);
+        delete out.passHash; delete out.salt; delete out.recHash; delete out.recSalt;
+        return out;
       });
     },
 
     logout: function () {
       return wait(50).then(function () { setSession(null); return true; });
+    },
+
+    signOut: function () {
+      return wait(40).then(function () { setSession(null); return true; });
     },
 
     currentUser: function () {
@@ -467,12 +611,127 @@
           if (!areas.length) fail('invalid', 'لازم منطقة واحدة على الأقل.');
           u.areas = areas;
         }
-        if (payload.pin) {
-          if (!/^\d{4,6}$/.test(String(payload.pin))) fail('invalid', 'كود الدخول من 4 لـ 6 أرقام.');
-          u.pin = String(payload.pin);
-        }
         writeDb(d);
-        return clone(u);
+        var out = clone(u);
+        delete out.passHash; delete out.salt; delete out.recHash; delete out.recSalt;
+        return out;
+      });
+    },
+
+    /* --- المالك وأكواد التفعيل --- */
+
+    ownerExists: function () {
+      return wait(30).then(function () { return !!db().owner; });
+    },
+
+    ownerCurrent: function () {
+      return wait(30).then(function () {
+        var s = sessionRaw();
+        if (!s || s.kind !== 'owner') return null;
+        var o = db().owner;
+        return o && o.id === s.id ? { id: o.id, name: o.name, username: o.username } : null;
+      });
+    },
+
+    createOwner: function (payload) {
+      return wait(150).then(function () {
+        var d = db();
+        if (d.owner) fail('exists', 'فيه حساب مالك على الجهاز بالفعل.');
+        var name = String(payload.name || '').trim();
+        var username = String(payload.username || '').trim().toLowerCase();
+        var password = String(payload.password || '');
+        if (name.length < 3) fail('invalid', 'اكتب اسمك بالكامل.');
+        if (!/^[a-z0-9._-]{3,20}$/.test(username)) fail('invalid', 'اسم المستخدم 3–20 حرف إنجليزي أو أرقام.');
+        if (password.length < 6) fail('invalid', 'كلمة السر 6 حروف على الأقل.');
+        var salt = randomSalt();
+        var owner = { id: uid('o'), name: name, username: username, salt: salt, iterations: PBKDF2_ITERATIONS, passHash: null, createdAt: localDate() };
+        return hashSecret(password, salt, PBKDF2_ITERATIONS).then(function (h) {
+          owner.passHash = h;
+          d.owner = owner;
+          writeDb(d);
+          setSession('owner', owner.id);
+          return { id: owner.id, name: owner.name, username: owner.username };
+        });
+      });
+    },
+
+    ownerLogin: function (username, password) {
+      return wait(140).then(function () {
+        var d = db();
+        var o = d.owner;
+        if (!o) fail('not_found', 'مفيش حساب مالك على الجهاز.');
+        if (String(username || '').trim().toLowerCase() !== o.username) fail('not_found', 'بيانات المالك غلط.');
+        return hashSecret(String(password || ''), o.salt, o.iterations).then(function (h) {
+          if (!sameSecret(h, o.passHash)) fail('bad_password', 'كلمة السر غلط.');
+          setSession('owner', o.id);
+          return { id: o.id, name: o.name, username: o.username };
+        });
+      });
+    },
+
+    generateCode: function (payload) {
+      payload = payload || {};
+      return wait(120).then(function () {
+        var d = db();
+        if (!d.owner) fail('not_found', 'مفيش حساب مالك.');
+        var days = Number(payload.days || 7);
+        if (!(days >= 1 && days <= 90)) days = 7;
+        var alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+        var bytes = new Uint8Array(8);
+        crypto.getRandomValues(bytes);
+        var raw = '';
+        for (var i = 0; i < bytes.length; i++) raw += alphabet[bytes[i] % alphabet.length];
+        var code = raw.slice(0, 4) + '-' + raw.slice(4);
+        var rec = {
+          id: uid('ac'), code: code, createdAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + days * 24 * 3600 * 1000).toISOString(),
+          usedAt: null, usedBy: null, usedByName: null, revokedAt: null
+        };
+        d.codes.push(rec);
+        writeDb(d);
+        return clone(rec);
+      });
+    },
+
+    listCodes: function () {
+      return wait(60).then(function () {
+        var d = db();
+        var now = new Date().toISOString();
+        return d.codes.slice().sort(function (a, b) { return a.createdAt < b.createdAt ? 1 : -1; })
+          .map(function (c) {
+            var state = c.revokedAt ? 'revoked' : (c.usedAt ? 'used' : (c.expiresAt < now ? 'expired' : 'unused'));
+            return {
+              id: c.id, code: c.code, createdAt: c.createdAt, expiresAt: c.expiresAt,
+              usedAt: c.usedAt, usedByName: c.usedByName, revokedAt: c.revokedAt, state: state
+            };
+          });
+      });
+    },
+
+    revokeCode: function (id) {
+      return wait(100).then(function () {
+        var d = db();
+        var c = d.codes.filter(function (x) { return x.id === id; })[0];
+        if (!c) fail('not_found', 'الكود مش موجود.');
+        if (c.usedAt) fail('used', 'الكود ده مستخدم بالفعل — مش ممكن يتلغى.');
+        c.revokedAt = new Date().toISOString();
+        writeDb(d);
+        return true;
+      });
+    },
+
+    listReps: function () {
+      return wait(80).then(function () {
+        var d = db();
+        return d.users.filter(function (u) { return !u.isDemo; }).map(function (u) {
+          var code = d.codes.filter(function (c) { return c.usedBy === u.id; })[0];
+          return {
+            id: u.id, name: u.name, username: u.username, phone: u.phone,
+            areas: u.areas || [], createdAt: u.createdAt,
+            code: code ? code.code : null,
+            merchants: d.merchants.filter(function (m) { return m.repId === u.id; }).length
+          };
+        }).sort(function (a, b) { return a.createdAt < b.createdAt ? 1 : -1; });
       });
     },
 
