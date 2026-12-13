@@ -1021,7 +1021,7 @@
 
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', function () {
-      navigator.serviceWorker.register('sw.js').then(function (reg) {
+      navigator.serviceWorker.register('sw.js', { scope: './' }).then(function (reg) {
         reg.addEventListener('updatefound', function () {
           var nw = reg.installing;
           if (!nw) return;
@@ -1029,7 +1029,10 @@
             if (nw.state === 'installed' && navigator.serviceWorker.controller) showUpdateBar(nw);
           });
         });
-      }).catch(function () { /* مش مشكلة لو المتصفح مش مدعّم */ });
+      }).catch(function (err) {
+        // لو التسجيل فشل، لازم يبان في الكونسول بدل ما يختفي
+        console.warn('service worker registration failed:', err && err.message);
+      });
 
       // أول تثبيت مش محتاج reload — بس التحديث الفعلي بعد ما يكون فيه controller
       var hadController = !!navigator.serviceWorker.controller;
