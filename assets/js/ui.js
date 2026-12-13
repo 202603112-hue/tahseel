@@ -10,11 +10,11 @@
   var DAYS = ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
 
   var METHODS = {
-    cash: { label: 'كاش', badge: 'cash', icon: '💵' },
-    fawry: { label: 'فوري', badge: 'fawry', icon: '🏧' },
-    wallet: { label: 'محفظة', badge: 'wallet', icon: '📱' },
-    transfer: { label: 'تحويل', badge: 'fawry', icon: '🏦' },
-    goods: { label: 'بضاعة', badge: '', icon: '📦' }
+    cash: { label: 'كاش', badge: 'cash' },
+    fawry: { label: 'فوري', badge: 'fawry' },
+    wallet: { label: 'محفظة', badge: 'wallet' },
+    transfer: { label: 'تحويل', badge: 'fawry' },
+    goods: { label: 'بضاعة', badge: '' }
   };
 
   function esc(s) {
@@ -198,7 +198,10 @@
     check: '<path d="m4.5 12.5 5 5 10-11"/>',
     users: '<circle cx="9" cy="8" r="3.4"/><path d="M2.5 20.5v-1.8a5 5 0 0 1 5-5h3a5 5 0 0 1 5 5v1.8"/><path d="M17 4.8a3.4 3.4 0 0 1 0 6.6"/><path d="M21.5 20.5v-1.6a4.4 4.4 0 0 0-3-4.1"/>',
     clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
-    alert: '<path d="M12 3.5 21.5 20H2.5Z"/><path d="M12 9.5v4.5M12 17h.01"/>'
+    alert: '<path d="M12 3.5 21.5 20H2.5Z"/><path d="M12 9.5v4.5M12 17h.01"/>',
+    in: '<path d="M12 4v11"/><path d="m7.5 10.5 4.5 4.5 4.5-4.5"/><path d="M4.5 20h15"/>',
+    out: '<path d="M12 20V9"/><path d="m7.5 13.5 4.5-4.5 4.5 4.5"/><path d="M4.5 4h15"/>',
+    ret: '<path d="M9 7H5.5v-3.5"/><path d="M5.9 7.4A8 8 0 1 1 4 12"/>'
   };
 
   function icon(name, size) {
