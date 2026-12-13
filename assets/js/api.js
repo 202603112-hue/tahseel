@@ -1,31 +1,33 @@
 /* ==========================================================================
-   تحصيل — طبقة البيانات (Data API)
+   تحصيل — طبقة البيانات (Data API) — نسخة Supabase
    --------------------------------------------------------------------------
-   كل الشاشات بتتكلم مع الـ API ده بس، ومش بتلمس التخزين ولا تفاصيله.
-   الشكل نفس شكل أي سيرفر: كل دالة async وبترجع Promise، وبترمي Error
-   فيه .code عند الفشل.
+   الشاشات بتكلم الـ API ده بس، والـ API بيكلم الباك إند (Supabase) من خلال
+   sb.js. نفس أسماء الدوال ونفس الأشكال اللي الشاشات متعودة عليها، فمفيش
+   شاشة اتغيرت بسبب الباك إند.
 
-   نموذج التاجر = دفتر حركات (movements):
-     type = 'send'    «إرسال» فلوس للتاجر
-     type = 'collect' «تحصيل» فلوس من التاجر
-     رصيد التاجر = مجموع الإرسالات − مجموع التحصيلات = «المرتجعات»
-     (لو التحصيل أكبر من الإرسال، الرصيد بيطلع بالسالب = زيادة تحصيل)
-
-   كل البيانات مقصورة على المندوب اللي داخل (repId من الجلسة).
-   نفس القاعدة بتتطبق في Supabase بـ RLS بعدين.
+   - القراءة: من الباك إند، وبتتخزن نسخة على الجهاز عشان تشتغل أوفلاين.
+   - الكتابة: بتتكتب على الجهاز فورًا وبتتحط في طابور، وبتترفع بـ upsert
+     بمعرّف بيتولد على الجهاز (UUID) فمفيش تكرار لو الإرسال اتعاد.
+   - الأرصدة: من view client_balances لما يكون فيه نت، ومن الحركات المحفوظة
+     لما يكون مفيش. قاعدة المستخدم: المرتجع = بعت − حصلت − المرتجع الصريح.
    ========================================================================== */
 (function (global) {
   'use strict';
 
-  var DB_KEY = 'tahseel.db.v6';
-  var SESSION_KEY = 'tahseel.session.v6';
-  var VERSION = 6;
-  var NETWORK_DELAY = 120;
+  var SB = global.SB;
+  var DB_KEY = 'tahseel.mirror.v7';
+  var DAY_KEY = 'tahseel.sessionday.v1';
+  var VERSION = 7;
   var TZ = 'Africa/Cairo';
 
   var COLLECT_METHODS = ['cash', 'fawry', 'wallet'];
   var SEND_METHODS = ['cash', 'transfer', 'goods'];
   var RET_METHODS = ['goods'];
+
+  var METHOD_LABEL = { cash: 'كاش', fawry: 'فوري', wallet: 'محفظة', transfer: 'تحويل', goods: 'بضاعة' };
+
+  var TYPE_TO_DB = { send: 'sent', collect: 'collected', ret: 'returned' };
+  var TYPE_FROM_DB = { sent: 'send', collected: 'collect', returned: 'ret' };
 
   /* ---------------------------------------------------------------- أدوات */
 
@@ -48,10 +50,6 @@
     return localDate(d);
   }
 
-  function uid(prefix) {
-    return prefix + '_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
-  }
-
   function uuid() {
     if (global.crypto && typeof global.crypto.randomUUID === 'function') return global.crypto.randomUUID();
     return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
@@ -60,12 +58,13 @@
     });
   }
 
-  function wait(ms) { return new Promise(function (r) { setTimeout(r, ms || NETWORK_DELAY); }); }
+  function wait(ms) { return new Promise(function (r) { setTimeout(r, ms || 40); }); }
   function clone(v) { return JSON.parse(JSON.stringify(v)); }
 
-  function fail(code, message) {
+  function fail(code, message, detail) {
     var e = new Error(message);
     e.code = code;
+    if (detail) e.detail = detail;
     throw e;
   }
 
@@ -76,353 +75,575 @@
 
   function round2(n) { return Math.round(n * 100) / 100; }
   function digits(s) { return String(s || '').replace(/\D/g, ''); }
-
   function sum(list, pick) {
     return round2(list.reduce(function (s, x) { return s + (pick ? pick(x) : x.amount); }, 0));
   }
 
-  /* ------------------------------------------- الاتصال وطابور المزامنة */
+  function isOnline() { return SB ? SB.isOnline() : true; }
 
-  function isOnline() {
-    try { return navigator.onLine !== false; } catch (e) { return true; }
+  /* ------------------------------------------------------ المرآة المحلية */
+
+  function emptyMirror() {
+    return {
+      v: VERSION, rep: null, access: null, areas: [], clients: [], balances: null,
+      movements: [], days: [], handovers: [], outbox: [], receipts: {},
+      owner: { reps: [], codes: [] }, lastSync: null
+    };
   }
 
-  // كل حركة بتتكتب على الجهاز على طول. لو مفيش نت، بنعلّمها إنها مستنية ترفع
-  function markPending(rec) {
-    if (!rec) return rec;
-    if (isOnline()) delete rec.pendingSync;
-    else rec.pendingSync = true;
-    return rec;
-  }
-
-  function outboxState(d) {
-    var pending = d.movements.filter(function (x) { return x.pendingSync; }).length +
-      d.merchants.filter(function (x) { return x.pendingSync; }).length +
-      d.handovers.filter(function (x) { return x.pendingSync; }).length;
-    return { online: isOnline(), pending: pending };
-  }
-
-  /* --------------------------------------------------- كلمات السر (PBKDF2) */
-
-  var PBKDF2_ITERATIONS = 210000;
-
-  function b64(buf) {
-    var bytes = new Uint8Array(buf), bin = '';
-    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-    return btoa(bin);
-  }
-
-  function unb64(str) {
-    var bin = atob(str), out = new Uint8Array(bin.length);
-    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
-  }
-
-  function randomSalt() {
-    var a = new Uint8Array(16);
-    crypto.getRandomValues(a);
-    return b64(a);
-  }
-
-  function newRecoveryCode() {
-    var a = new Uint8Array(9);
-    crypto.getRandomValues(a);
-    var s = b64(a).replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 12);
-    return s.match(/.{1,4}/g).join('-');
-  }
-
-  function hashSecret(secret, saltB64, iterations) {
-    var enc = new TextEncoder();
-    return crypto.subtle.importKey('raw', enc.encode(String(secret)), 'PBKDF2', false, ['deriveBits'])
-      .then(function (key) {
-        return crypto.subtle.deriveBits({
-          name: 'PBKDF2', salt: unb64(saltB64),
-          iterations: iterations || PBKDF2_ITERATIONS, hash: 'SHA-256'
-        }, key, 256);
-      })
-      .then(function (bits) { return b64(bits); });
-  }
-
-  function sameSecret(a, b) {
-    if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
-    var diff = 0;
-    for (var i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-    return diff === 0;
-  }
-
-  /* --------------------------------------------------------- التخزين */
-
-  function readDb() {
+  function readMirror() {
     try {
       var raw = localStorage.getItem(DB_KEY);
-      return raw ? JSON.parse(raw) : null;
+      if (!raw) return null;
+      var d = JSON.parse(raw);
+      return d && d.v === VERSION ? d : null;
     } catch (e) { return null; }
   }
 
-  function writeDb(db) {
+  function writeMirror(d) {
     try {
-      localStorage.setItem(DB_KEY, JSON.stringify(db));
+      localStorage.setItem(DB_KEY, JSON.stringify(d));
     } catch (e) {
       fail('storage_full',
-        'مساحة التخزين في المتصفح امتلت. صدّر كشوفك وامسح صور الإيصالات القديمة، أو اعمل نسخة احتياطية ثم إعادة تعيين.');
+        'مساحة التخزين في المتصفح امتلت. صدّر نسخة كاملة وامسح صور الإيصالات القديمة، وبعدين جرّب تاني.');
     }
   }
 
-  function db() {
-    var d = readDb();
-    if (!d || d.version !== VERSION) {
-      d = { version: VERSION, owner: null, codes: [], users: [], merchants: [], movements: [], handovers: [], days: [], createdAt: new Date().toISOString() };
-      writeDb(d);
-    }
-    if (!d.days) d.days = [];
-    if (!d.movements) d.movements = [];
-    if (!d.codes) d.codes = [];
-    if (d.owner === undefined) d.owner = null;
-    return d;
+  var M = null;
+  function mirror() {
+    if (!M) M = readMirror() || emptyMirror();
+    return M;
   }
+  function save() { writeMirror(mirror()); }
 
   /* --------------------------------------------------------- الجلسة */
 
-  // الجلسة بتخلص مع بداية يوم جديد (نص ليل القاهرة) — نفس حدود كشف اليوم
-  function sessionRaw() {
-    try {
-      var raw = localStorage.getItem(SESSION_KEY);
-      if (!raw) return null;
-      var s = JSON.parse(raw);
-      if (!s || !s.kind || !s.id) return null;
-      if (s.day !== localDate()) { localStorage.removeItem(SESSION_KEY); return null; }
-      return s;
-    } catch (e) { return null; }
+  function sessionDay() {
+    try { return localStorage.getItem(DAY_KEY); } catch (e) { return null; }
+  }
+  function stampSessionDay() {
+    try { localStorage.setItem(DAY_KEY, localDate()); } catch (e) { /* ignore */ }
+  }
+  function clearSessionDay() {
+    try { localStorage.removeItem(DAY_KEY); } catch (e) { /* ignore */ }
   }
 
-  function sessionUserId() {
-    var s = sessionRaw();
-    return s && s.kind === 'rep' ? s.id : null;
+  // الجلسة بتخلص مع بداية يوم جديد بتوقيت القاهرة — نفس حدود كشف اليوم
+  function sessionExpiredByDay() {
+    var d = sessionDay();
+    return !!(d && d !== localDate());
   }
 
-  function setSession(kind, id) {
-    try {
-      if (kind && id) localStorage.setItem(SESSION_KEY, JSON.stringify({ kind: kind, id: id, day: localDate() }));
-      else localStorage.removeItem(SESSION_KEY);
-    } catch (e) { /* ignore */ }
+  function signedIn() { return !!(SB && SB.signedIn()); }
+
+  function requireSession() {
+    if (!signedIn()) fail('unauthorized', 'لازم تسجل الدخول الأول.');
+    if (sessionExpiredByDay()) {
+      SB.signOut();
+      clearSessionDay();
+      fail('session_expired', 'اليوم اتغير — سجّل الدخول تاني.');
+    }
   }
 
-  function currentUser(d) {
-    var id = sessionUserId();
-    if (!id) return null;
-    var u = (d || db()).users.filter(function (x) { return x.id === id; })[0];
-    return u ? clone(u) : null;
+  function canWrite() {
+    var m = mirror();
+    if (m.access && m.access.can_write === false) {
+      fail('read_only',
+        'الاشتراك خلص — الحساب دلوقتي قراءة بس. تقدر تشوف كشفك وتصدّره، وبس تدخل كود تجديد من صاحب الحساب تقدر تسجل حركات تاني.',
+        { accessUntil: m.access.access_until || null, daysLeft: m.access.days_left });
+    }
   }
 
-  function requireUser(d) {
-    var u = currentUser(d);
-    if (!u) fail('unauthorized', 'لازم تسجل الدخول الأول.');
-    return u;
+  function seedAreas() {
+    var seed = global.MO_AMIN_SEED || [];
+    return Array.isArray(seed) ? seed : (seed.areas || []);
   }
 
-  function ownMerchants(d, repId) {
-    return d.merchants.filter(function (m) { return m.repId === repId; });
+  function requireOwner() {
+    var m = mirror();
+    if (!m.access || !m.access.is_owner) fail('unauthorized', 'الشاشة دي لصاحب الحساب بس.');
   }
 
-  /* ------------------------------------------------ حركات ورصيد التاجر */
+  /* ---------------------------------------------------- الهيدرايت (قراءة) */
 
-  function movementsOf(d, merchantId) {
-    return d.movements.filter(function (x) { return x.merchantId === merchantId; });
+  var HYDRATE_TTL = 12000;
+
+  function pick(rows) { return rows || []; }
+
+  function hydrate(force) {
+    return wait(0).then(function () {
+      requireSession();
+      var m = mirror();
+      if (!force && m.lastSync && (Date.now() - m.lastSync) < HYDRATE_TTL) return m;
+      if (!isOnline()) return m;
+
+      return Promise.all([
+        SB.rest('reps').select('id,username,display_name,phone,is_owner,is_active,access_until').eq('id', SB.user().id).single(),
+        SB.rest('my_access').select('*').eq('id', SB.user().id).single(),
+        SB.rest('areas').select('id,name,created_by'),
+        SB.rest('rep_areas').select('area_id'),
+        SB.rest('clients').select('id,shop_name,owner_name,phone,area_id,note,is_active,created_at,updated_at'),
+        SB.rest('movements').select('id,client_id,rep_id,type,amount,method,note,receipt_path,occurred_at,created_at,day').order('occurred_at', true).limit(5000),
+        SB.rest('days').select('rep_id,day,opening_balance,closed_at,note'),
+        SB.rest('handovers').select('id,rep_id,amount,note,handed_at,day'),
+        SB.rest('client_balances').select('client_id,sent_total,collected_total,returned_total').then(pick).catch(function () { return null; })
+      ]).then(function (r) {
+        var repRow = r[0], access = r[1], areas = pick(r[2]), repAreas = pick(r[3]);
+        var clients = pick(r[4]), movements = pick(r[5]), days = pick(r[6]), handovers = pick(r[7]);
+        var balances = r[8];
+
+        if (!repRow) {
+          fail('not_linked', 'الحساب ده مش مربوط بمندوب في الباك إند. صاحب الحساب لازم يعمله صف في جدول المناديب.');
+        }
+
+        var myAreaIds = repAreas.map(function (x) { return x.area_id; });
+        var areaNames = {};
+        areas.forEach(function (a) { areaNames[a.id] = a.name; });
+
+        m.rep = {
+          id: repRow.id, username: repRow.username, name: repRow.display_name,
+          phone: repRow.phone || '', isOwner: !!repRow.is_owner,
+          areas: myAreaIds.map(function (id) { return areaNames[id]; }).filter(Boolean)
+        };
+        m.access = access ? {
+          access_until: access.access_until, days_left: access.days_left,
+          can_write: !!access.can_write, is_owner: !!access.is_owner
+        } : { access_until: null, days_left: null, can_write: false, is_owner: !!repRow.is_owner };
+
+        m.areas = areas.map(function (a) { return { id: a.id, name: a.name }; });
+
+        // الحركات اللي لسه في الطابور (لسه مرفوعتش) بتفضل على الجهاز
+        var pending = m.movements.filter(function (x) { return x.pendingSync; });
+        var byId = {};
+        movements.forEach(function (x) { byId[x.id] = x; });
+        pending.forEach(function (x) { byId[x.id] = x; });
+        m.movements = Object.keys(byId).map(function (k) { return byId[k]; });
+
+        var pendingClients = m.clients.filter(function (x) { return x.pendingSync; });
+        var cById = {};
+        clients.forEach(function (c) { cById[c.id] = c; });
+        pendingClients.forEach(function (c) { cById[c.id] = c; });
+        m.clients = Object.keys(cById).map(function (k) { return cById[k]; });
+
+        var pendingHandovers = m.handovers.filter(function (x) { return x.pendingSync; });
+        var hById = {};
+        handovers.forEach(function (h) { hById[h.id] = h; });
+        pendingHandovers.forEach(function (h) { hById[h.id] = h; });
+        m.handovers = Object.keys(hById).map(function (k) { return hById[k]; });
+
+        var pendingDays = m.days.filter(function (x) { return x.pendingSync; });
+        var dByDay = {};
+        days.forEach(function (d) { dByDay[d.day] = d; });
+        pendingDays.forEach(function (d) { dByDay[d.day] = d; });
+        m.days = Object.keys(dByDay).map(function (k) { return dByDay[k]; });
+
+        m.balances = balances ? (function () {
+          var map = {};
+          balances.forEach(function (b) { map[b.client_id] = b; });
+          return map;
+        })() : null;
+
+        m.lastSync = Date.now();
+        save();
+        return m;
+      }).catch(function (e) {
+        if (e && e.code === 'offline') return m;  // نكمل بالنسخة المحلية
+        throw e;
+      });
+    });
   }
 
-  function merchantStats(d, m) {
-    var mv = movementsOf(d, m.id);
-    var sent = sum(mv.filter(function (x) { return x.type === 'send'; }));
-    var collected = sum(mv.filter(function (x) { return x.type === 'collect'; }));
-    var ret = sum(mv.filter(function (x) { return x.type === 'ret'; }));
+  function touchSync() {
+    var m = mirror();
+    m.lastSync = 0;
+  }
+
+  /* ------------------------------------------- طابور المزامنة (الكتابة) */
+
+  var OP_ORDER = { area: 1, client: 2, movement: 3, handover: 4, day: 5, receipt: 6 };
+
+  function enqueue(op) {
+    var m = mirror();
+    op.id = op.id || uuid();
+    op.createdAt = op.createdAt || new Date().toISOString();
+    op.tries = op.tries || 0;
+    m.outbox.push(op);
+    save();
+    return op;
+  }
+
+  function dropOp(id) {
+    var m = mirror();
+    m.outbox = m.outbox.filter(function (o) { return o.id !== id; });
+    save();
+  }
+
+  function outboxState() {
+    var m = mirror();
+    var pending = m.outbox.filter(function (o) { return !o.error; }).length;
+    var failed = m.outbox.filter(function (o) { return !!o.error; }).length;
+    var offlineWrites = m.movements.filter(function (x) { return x.pendingSync; }).length +
+      m.clients.filter(function (x) { return x.pendingSync; }).length +
+      m.handovers.filter(function (x) { return x.pendingSync; }).length +
+      m.days.filter(function (x) { return x.pendingSync; }).length;
     return {
-      sent: sent,
-      collected: collected,
-      ret: ret,
+      online: isOnline(), pending: Math.max(pending, offlineWrites), failed: failed,
+      errors: m.outbox.filter(function (o) { return o.error; })
+        .map(function (o) { return { kind: o.kind, message: o.error }; })
+    };
+  }
+
+  function clearPending(kind, key) {
+    var m = mirror();
+    if (kind === 'movement') {
+      m.movements.forEach(function (x) { if (x.id === key) delete x.pendingSync; });
+    } else if (kind === 'client') {
+      m.clients.forEach(function (x) { if (x.id === key) delete x.pendingSync; });
+    } else if (kind === 'handover') {
+      m.handovers.forEach(function (x) { if (x.id === key) delete x.pendingSync; });
+    } else if (kind === 'day') {
+      m.days.forEach(function (x) { if (x.day === key) delete x.pendingSync; });
+    }
+  }
+
+  function movementRow(x) {
+    return {
+      id: x.id, client_id: x.client_id, rep_id: x.rep_id,
+      type: x.type, amount: x.amount, method: x.method,
+      note: x.note || null, receipt_path: x.receipt_path || null,
+      occurred_at: x.occurred_at, created_at: x.created_at
+    };
+  }
+
+  function runOp(op) {
+    var m = mirror();
+    if (op.kind === 'area') {
+      return SB.rest('areas').insert([{ id: op.payload.id, name: op.payload.name, created_by: m.rep.id }], {});
+    }
+    if (op.kind === 'client') {
+      return SB.rest('clients').insert([{
+        id: op.payload.id, shop_name: op.payload.shop_name, owner_name: op.payload.owner_name || null,
+        phone: op.payload.phone || null, area_id: op.payload.area_id, note: op.payload.note || null,
+        created_by: m.rep.id
+      }], {});
+    }
+    if (op.kind === 'clientUpdate') {
+      return SB.rest('clients').eq('id', op.payload.id).update({
+        shop_name: op.payload.shop_name, owner_name: op.payload.owner_name || null,
+        phone: op.payload.phone || null, area_id: op.payload.area_id, note: op.payload.note || null
+      });
+    }
+    if (op.kind === 'movement') {
+      return SB.rest('movements').insert([op.payload], { onConflict: 'id', ignoreDuplicates: true });
+    }
+    if (op.kind === 'handover') {
+      return SB.rest('handovers').insert([op.payload], { onConflict: 'id', ignoreDuplicates: true });
+    }
+    if (op.kind === 'day') {
+      return SB.rest('days').upsert([op.payload], { onConflict: 'rep_id,day' });
+    }
+    if (op.kind === 'receipt') {
+      return uploadReceiptOp(op.payload);
+    }
+    return Promise.resolve(true);
+  }
+
+  function uploadReceiptOp(payload) {
+    var m = mirror();
+    var dataUrl = m.receipts[payload.localKey];
+    if (!dataUrl) return Promise.resolve(true);
+    return dataUrlToBlob(dataUrl).then(function (blob) {
+      return SB.upload('receipts', payload.path, blob, blob.type || 'image/jpeg');
+    }).then(function () {
+      return SB.rest('movements').eq('id', payload.movementId).update({ receipt_path: payload.path });
+    }).then(function () {
+      m.movements.forEach(function (x) { if (x.id === payload.movementId) x.receipt_path = payload.path; });
+      delete m.receipts[payload.localKey];
+      save();
+      return true;
+    });
+  }
+
+  function dataUrlToBlob(dataUrl) {
+    return fetch(dataUrl).then(function (r) { return r.blob(); });
+  }
+
+  var flushing = false;
+
+  function flush() {
+    if (flushing) return Promise.resolve(outboxState());
+    if (!isOnline() || !signedIn()) return Promise.resolve(outboxState());
+    flushing = true;
+    var m = mirror();
+    var queue = m.outbox.slice().sort(function (a, b) {
+      return (OP_ORDER[a.kind] || 9) - (OP_ORDER[b.kind] || 9);
+    });
+
+    function step(i) {
+      if (i >= queue.length) return Promise.resolve(true);
+      var op = queue[i];
+      if (op.error) return step(i + 1);
+      return runOp(op).then(function () {
+        if (op.kind === 'movement' || op.kind === 'client' || op.kind === 'handover' || op.kind === 'day') {
+          clearPending(op.kind, op.key);
+        }
+        dropOp(op.id);
+        return step(i + 1);
+      }).catch(function (e) {
+        if (e && (e.code === 'offline' || e.code === 'timeout')) return false; // نكمل بعدين
+        if (e && e.code === '23505') { dropOp(op.id); return step(i + 1); }   // مكرر = وصل قبل كده
+        // خطأ من السيرفر (صلاحية/قفل يوم): بنسجله ونكمّل، من غير ما نضيع الحركة
+        var mm = mirror();
+        mm.outbox.forEach(function (o) {
+          if (o.id === op.id) { o.error = (e && e.message) || 'مرفوض من السيرفر'; o.tries = (o.tries || 0) + 1; }
+        });
+        save();
+        return step(i + 1);
+      });
+    }
+
+    return step(0).then(function (ok) {
+      flushing = false;
+      save();
+      return outboxState();
+    }).catch(function () {
+      flushing = false;
+      return outboxState();
+    });
+  }
+
+  /* ---------------------------------------------------- كشف الحساب/الوصول */
+
+  function accessOut() {
+    var m = mirror();
+    var a = m.access || {};
+    return {
+      canWrite: a.can_write !== false,
+      isOwner: !!a.is_owner,
+      accessUntil: a.access_until || null,
+      daysLeft: a.days_left == null ? null : a.days_left
+    };
+  }
+
+
+  /* ------------------------------------------------- حسابات محلية مساعدة */
+
+  function areaName(id) {
+    var a = mirror().areas.filter(function (x) { return x.id === id; })[0];
+    return a ? a.name : '';
+  }
+
+  function areaIdByName(name) {
+    var a = mirror().areas.filter(function (x) { return x.name === name; })[0];
+    return a ? a.id : null;
+  }
+
+  // المنطقة بتتعمل مرة واحدة على الجهاز، وبتترفع في الطابور
+  function ensureArea(name) {
+    var id = areaIdByName(name);
+    if (id) return Promise.resolve(id);
+    var m = mirror();
+    var row = { id: uuid(), name: name };
+    m.areas.push(row);
+    enqueue({ kind: 'area', payload: { id: row.id, name: row.name } });
+    if (m.rep && m.rep.areas.indexOf(name) === -1) m.rep.areas.push(name);
+    save();
+    return Promise.resolve(row.id);
+  }
+
+  function movementsOf(clientId) {
+    return mirror().movements.filter(function (x) { return x.client_id === clientId; });
+  }
+
+  function statsFor(clientId) {
+    var m = mirror();
+    var b = m.balances && m.balances[clientId];
+    if (b) {
+      // الـ view بيطرح المرتجع بنفسه: الرصيد = بعت − حصلت − مرتجع
+      return {
+        sent: round2(num(b.sent_total)),
+        collected: round2(num(b.collected_total)),
+        ret: round2(num(b.returned_total)),
+        balance: round2(num(b.balance)),
+        movementsCount: movementsOf(clientId).length
+      };
+    }
+    var mv = movementsOf(clientId);
+    var sent = sum(mv.filter(function (x) { return x.type === 'sent'; }));
+    var collected = sum(mv.filter(function (x) { return x.type === 'collected'; }));
+    var ret = sum(mv.filter(function (x) { return x.type === 'returned'; }));
+    return {
+      sent: sent, collected: collected, ret: ret,
       balance: round2(sent - collected - ret),
       movementsCount: mv.length
     };
   }
 
-  function merchantOut(d, m) {
-    var st = merchantStats(d, m);
+  function clientOut(c) {
+    var st = statsFor(c.id);
     return {
-      id: m.id, name: m.name, ownerName: m.ownerName || '', phone: m.phone || '',
-      area: m.area || '', notes: m.notes || '', createdAt: m.createdAt,
+      id: c.id, name: c.shop_name, ownerName: c.owner_name || '', phone: c.phone || '',
+      area: areaName(c.area_id), notes: c.note || '', createdAt: c.created_at,
       sent: st.sent, collected: st.collected, ret: st.ret, balance: st.balance,
-      movementsCount: st.movementsCount
+      movementsCount: st.movementsCount, pendingSync: !!c.pendingSync
     };
   }
 
-  function returnsTotals(d, repId) {
+  function returnsTotals() {
     var positive = 0, negative = 0, withBalance = 0;
-    ownMerchants(d, repId).forEach(function (m) {
-      var b = merchantStats(d, m).balance;
+    mirror().clients.forEach(function (c) {
+      var b = statsFor(c.id).balance;
       if (b > 0) { positive += b; withBalance++; }
       else if (b < 0) negative += -b;
     });
     return {
-      returns: round2(positive),
-      overage: round2(negative),
-      net: round2(positive - negative),
-      merchantsWithBalance: withBalance
+      returns: round2(positive), overage: round2(negative),
+      net: round2(positive - negative), merchantsWithBalance: withBalance
     };
   }
 
-  /* ------------------------------------------------ دورة اليوم والأرصدة */
-
-  function cashCollectedOn(d, repId, date) {
-    return sum(d.movements.filter(function (x) {
-      return x.repId === repId && x.type === 'collect' && x.method === 'cash' && x.date === date;
-    }));
+  function dayRow(date) {
+    return mirror().days.filter(function (x) { return x.day === date; })[0] || null;
   }
 
-  function handoversOn(d, repId, date) {
-    return sum(d.handovers.filter(function (h) { return h.repId === repId && h.date === date; }));
+  function openingFor(date) {
+    var r = dayRow(date);
+    return r && r.opening_balance != null ? round2(Number(r.opening_balance)) : 0;
   }
 
-  function dayRecord(d, repId, date) {
-    return d.days.filter(function (x) { return x.repId === repId && x.date === date; })[0] || null;
+  function handoversOn(date) {
+    return sum(mirror().handovers.filter(function (h) { return h.day === date; }));
   }
 
-  function openingFor(d, repId, date) {
-    var rec = dayRecord(d, repId, date);
-    return rec && rec.opening != null ? round2(rec.opening) : 0;
+  function isDayClosed(date) {
+    var r = dayRow(date);
+    return !!(r && r.closed_at) || date < localDate();
   }
 
-  function ensureDayRecord(d, repId, date) {
-    var rec = dayRecord(d, repId, date);
-    if (rec) return rec;
-    rec = {
-      id: uid('day'), repId: repId, date: date, opening: 0, note: '',
-      openedAt: new Date().toISOString(), closedAt: null, auto: false, snapshot: null
-    };
-    d.days.push(rec);
-    return rec;
+  function ensureDayRecord(date) {
+    var r = dayRow(date);
+    if (r) return r;
+    var m = mirror();
+    r = { rep_id: m.rep.id, day: date, opening_balance: 0, closed_at: null, note: '', pendingSync: true };
+    m.days.push(r);
+    return r;
   }
 
-  function isDayClosed(d, repId, date) {
-    var rec = dayRecord(d, repId, date);
-    return !!(rec && rec.closedAt) || date < localDate();
+  function saveDay(date) {
+    var r = dayRow(date);
+    if (!r) return;
+    enqueue({
+      kind: 'day',
+      key: date,
+      payload: {
+        rep_id: mirror().rep.id, day: r.day,
+        opening_balance: round2(Number(r.opening_balance || 0)),
+        closed_at: r.closed_at || null, note: r.note || null
+      }
+    });
   }
 
-  // النقدية الفعلية في اليد = افتتاحية اليوم + كاش اليوم − المسلَّم
-  function cashInHandOn(d, repId, date) {
-    return round2(openingFor(d, repId, date) + cashCollectedOn(d, repId, date) - handoversOn(d, repId, date));
+  function dayMovements(date) {
+    return mirror().movements.filter(function (x) { return x.day === date; });
   }
 
-  function dayTotals(d, repId, date) {
-    var mv = d.movements.filter(function (x) { return x.repId === repId && x.date === date; });
-    var sends = mv.filter(function (x) { return x.type === 'send'; });
-    var cols = mv.filter(function (x) { return x.type === 'collect'; });
-    var rets = mv.filter(function (x) { return x.type === 'ret'; });
+  function dayTotals(date) {
+    var mv = dayMovements(date);
+    var sends = mv.filter(function (x) { return x.type === 'sent'; });
+    var cols = mv.filter(function (x) { return x.type === 'collected'; });
+    var rets = mv.filter(function (x) { return x.type === 'returned'; });
     var byMerchant = {};
-    mv.forEach(function (x) { byMerchant[x.merchantId] = true; });
+    mv.forEach(function (x) { byMerchant[x.client_id] = true; });
     return {
       movements: mv,
-      sent: sum(sends),
-      collected: sum(cols),
-      ret: sum(rets),
+      sent: sum(sends), collected: sum(cols), ret: sum(rets),
       cash: sum(cols.filter(function (x) { return x.method === 'cash'; })),
       fawry: sum(cols.filter(function (x) { return x.method === 'fawry'; })),
       wallet: sum(cols.filter(function (x) { return x.method === 'wallet'; })),
-      sendsCount: sends.length,
-      collectsCount: cols.length,
+      sendsCount: sends.length, collectsCount: cols.length,
       merchantsCount: Object.keys(byMerchant).length,
       returns: round2(sum(sends) - sum(cols) - sum(rets))
     };
   }
 
-  function areaBreakdown(d, repId, date) {
-    var merchants = ownMerchants(d, repId);
-    var mv = d.movements.filter(function (x) { return x.repId === repId && x.date === date; });
-    var me = d.users.filter(function (u) { return u.id === repId; })[0] || {};
-    var myAreas = (me.areas || []).slice();
+  function areaBreakdown(date) {
+    var m = mirror();
+    var mv = dayMovements(date);
+    var myAreas = (m.rep.areas || []).slice();
 
-    function rowFor(areaName, list) {
-      var ids = list.map(function (m) { return m.id; });
-      var mine = mv.filter(function (x) { return ids.indexOf(x.merchantId) > -1; });
+    function rowFor(name, list) {
+      var ids = list.map(function (c) { return c.id; });
+      var mine = mv.filter(function (x) { return ids.indexOf(x.client_id) > -1; });
       return {
-        area: areaName, merchants: list.length,
-        count: mine.length,
-        sent: sum(mine.filter(function (x) { return x.type === 'send'; })),
-        collected: sum(mine.filter(function (x) { return x.type === 'collect'; })),
-        balance: round2(list.reduce(function (s, m) { return s + Math.max(0, merchantStats(d, m).balance); }, 0))
+        area: name, merchants: list.length, count: mine.length,
+        sent: sum(mine.filter(function (x) { return x.type === 'sent'; })),
+        collected: sum(mine.filter(function (x) { return x.type === 'collected'; })),
+        balance: round2(list.reduce(function (s, c) { return s + Math.max(0, statsFor(c.id).balance); }, 0))
       };
     }
 
     var out = myAreas.map(function (a) {
-      return rowFor(a, merchants.filter(function (m) { return m.area === a; }));
+      return rowFor(a, m.clients.filter(function (c) { return areaName(c.area_id) === a; }));
     });
-    var extra = merchants.filter(function (m) { return myAreas.indexOf(m.area) === -1; });
+    var extra = m.clients.filter(function (c) { return myAreas.indexOf(areaName(c.area_id)) === -1; });
     if (extra.length) out.push(rowFor('مناطق تانية', extra));
     return out;
   }
 
-  function closeDayInternal(d, rep, date, handoverAmount, auto, note) {
-    var rec = ensureDayRecord(d, rep.id, date);
-    var opening = openingFor(d, rep.id, date);
-    var cash = cashCollectedOn(d, rep.id, date);
-    var handedBefore = handoversOn(d, rep.id, date);
-    var available = round2(opening + cash - handedBefore);
-    var amount = round2(Math.min(Math.max(0, num(handoverAmount)), available));
-
-    if (amount > 0) {
-      d.handovers.push({
-        id: uid('h'), clientId: uuid(), repId: rep.id, amount: amount, date: date,
-        note: note || (auto ? 'تسليم تلقائي — إقفال اليوم' : 'تسليم عند قفل اليوم'),
-        createdAt: new Date().toISOString(), dayClose: true
+  // الحركة: بتتكتب محليًا، وبتتحط في الطابور، وبترجع صف بالشكل اللي في قاعدة البيانات
+  function pushMovement(o) {
+    var m = mirror();
+    var dbType = TYPE_TO_DB[o.type] || o.type;
+    var method = o.method;               // cash / fawry / wallet / transfer / goods
+    var note = o.note || '';
+    var now = new Date().toISOString();
+    var row = {
+      id: o.id || uuid(), client_id: o.merchantId || o.clientId, rep_id: m.rep.id, type: dbType,
+      amount: round2(Number(o.amount)), method: method, note: note || null,
+      receipt_path: null, occurred_at: now, created_at: now, day: o.date || localDate(),
+      pendingSync: true
+    };
+    m.movements.push(row);
+    m.balances = null;
+    if (o.receipt) {
+      var localKey = 'r_' + row.id;
+      m.receipts[localKey] = o.receipt;
+      row.localReceiptKey = localKey;
+      enqueue({
+        kind: 'receipt',
+        payload: { localKey: localKey, movementId: row.id, path: m.rep.id + '/' + row.id + '.jpg' }
       });
     }
+    enqueue({ kind: 'movement', payload: movementRow(row), key: row.id });
+    return row;
+  }
 
-    var t = dayTotals(d, rep.id, date);
-    var totals = returnsTotals(d, rep.id);
-    var snap = {
-      date: date,
-      opening: opening,
-      sent: t.sent,
-      collected: t.collected,
-      cash: t.cash,
-      fawry: t.fawry,
-      wallet: t.wallet,
-      count: t.collectsCount,
-      sendsCount: t.sendsCount,
-      merchantsCount: t.merchantsCount,
-      returns: t.returns,
-      handed: round2(handedBefore + amount),
-      closingCash: round2(available - amount),
-      balanceTotal: totals.returns,
-      overage: totals.overage,
-      byArea: areaBreakdown(d, rep.id, date),
-      closedAt: new Date().toISOString(),
-      auto: !!auto
-    };
-
-    rec.closedAt = snap.closedAt;
-    rec.auto = !!auto;
-    rec.snapshot = snap;
-    return clone(rec);
+  function cashInHand(date) {
+    return round2(openingFor(date) + dayTotals(date).cash - handoversOn(date));
   }
 
   // إقفال تلقائي: أي يوم قديم عليه حركة واتنسي قفله، بيتقفل أول ما التطبيق يفتح
-  function ensureAutoClose(d) {
-    var me = currentUser(d);
-    if (!me) return false;
+  function autoClose() {
+    var m = mirror();
+    if (!m.rep) return false;
     var today = localDate();
-    var dates = d.movements.filter(function (x) { return x.repId === me.id && x.date < today; }).map(function (x) { return x.date; })
-      .concat(d.handovers.filter(function (h) { return h.repId === me.id && h.date < today; }).map(function (h) { return h.date; }));
-    var closed = d.days.filter(function (x) { return x.repId === me.id && x.closedAt; }).map(function (x) { return x.date; });
-    var pending = dates.filter(function (dt, i, arr) { return closed.indexOf(dt) === -1 && arr.indexOf(dt) === i; }).sort();
+    var dates = m.movements.map(function (x) { return x.day; })
+      .concat(m.handovers.map(function (h) { return h.day; }))
+      .filter(function (d) { return d < today; });
+    var closed = m.days.filter(function (x) { return x.closed_at; }).map(function (x) { return x.day; });
+    var pending = dates.filter(function (d, i, arr) {
+      return closed.indexOf(d) === -1 && arr.indexOf(d) === i;
+    }).sort();
     if (!pending.length) return false;
-    pending.forEach(function (dt) {
-      var rep = d.users.filter(function (u) { return u.id === me.id; })[0];
-      closeDayInternal(d, rep, dt, 0, true, '');
+    pending.forEach(function (d) {
+      var r = ensureDayRecord(d);
+      r.closed_at = new Date().toISOString();
+      r.auto = true;
+      saveDay(d);
     });
-    writeDb(d);
+    save();
     return true;
   }
-
-  /* ----------------------------------------------------- بيانات تجريبية */
 
   /* ------------------------------------------------------------- الـ API */
 
@@ -430,348 +651,381 @@
 
     /* --- الحساب والجلسة --- */
 
-    signup: function (payload) {
-      return wait(80).then(function () {
-        var d = db();
-        var codeStr = String(payload.code || '').trim().toUpperCase();
-        if (!codeStr) fail('code_required', 'لازم كود التفعيل اللي اداهالك صاحب الحساب.');
-        var code = d.codes.filter(function (c) { return c.code === codeStr; })[0];
-        if (!code) fail('code_invalid', 'كود التفعيل مش موجود.');
-        if (code.revokedAt) fail('code_revoked', 'الكود ده اتلغى.');
-        if (code.usedAt) fail('code_used', 'الكود ده استُخدم قبل كده.');
-        if (code.expiresAt && code.expiresAt < new Date().toISOString()) fail('code_expired', 'صلاحية الكود خلصت — اطلب كود جديد.');
-        var name = String(payload.name || '').trim();
-        var username = String(payload.username || '').trim().toLowerCase();
-        var phone = digits(payload.phone);
-        var password = String(payload.password || '');
-        var areas = (Array.isArray(payload.areas) ? payload.areas : String(payload.areas || payload.area || '').split(','))
-          .map(function (a) { return String(a || '').trim(); })
-          .filter(function (a, i, arr) { return a && arr.indexOf(a) === i; });
-
-        if (name.length < 3) fail('invalid', 'اكتب اسمك بالكامل.');
-        if (!/^[a-z0-9._-]{3,20}$/.test(username)) fail('invalid', 'اسم المستخدم 3–20 حرف إنجليزي أو أرقام (ونقطة أو شرطة).');
-        if (phone.length !== 11) fail('invalid', 'رقم الموبايل لازم 11 رقم.');
-        if (password.length < 6) fail('invalid', 'كلمة السر 6 حروف على الأقل.');
-        if (!areas.length) fail('invalid', 'ضيف منطقة واحدة على الأقل.');
-        if (d.users.some(function (u) { return u.username === username; })) {
-          fail('duplicate', 'اسم المستخدم ده محجوز على الجهاز.');
-        }
-        if (d.users.some(function (u) { return digits(u.phone) === phone; })) {
-          fail('duplicate', 'فيه حساب بالرقم ده على الجهاز.');
-        }
-
-        var salt = randomSalt();
-        var recCode = newRecoveryCode();
-        var recSalt = randomSalt();
-        var user = {
-          id: uid('u'), name: name, username: username, phone: phone, areas: areas,
-          salt: salt, iterations: PBKDF2_ITERATIONS, passHash: null,
-          recSalt: recSalt, recHash: null,
-          createdAt: localDate(), isDemo: false
-        };
-        d.users.push(user);
-        return hashSecret(password, salt, PBKDF2_ITERATIONS).then(function (h) {
-          user.passHash = h;
-          return hashSecret(recCode, recSalt, 60000);
-        }).then(function (rh) {
-          user.recHash = rh;
-          code.usedAt = new Date().toISOString();
-          code.usedBy = user.id;
-          code.usedByName = user.name;
-          writeDb(d);
-          setSession('rep', user.id);
-          var out = clone(user);
-          delete out.passHash; delete out.salt; delete out.recHash; delete out.recSalt;
-          out.recoveryCode = recCode;
-          return out;
-        });
+    login: function (payload) {
+      payload = payload || {};
+      var username = String(payload.username || '').trim();
+      var password = String(payload.password || '');
+      if (!username) return Promise.reject(Object.assign(new Error('اكتب اسم المستخدم.'), { code: 'invalid' }));
+      if (!password) return Promise.reject(Object.assign(new Error('اكتب كلمة السر.'), { code: 'invalid' }));
+      return SB.signIn(username, password).then(function () {
+        stampSessionDay();
+        M = null;
+        try { localStorage.removeItem(DB_KEY); } catch (e) { /* ignore */ }
+        return hydrate(true);
+      }).then(function (m) {
+        return API.currentUser();
       });
     },
 
-    login: function (username, password) {
-      return wait(120).then(function () {
-        var d = db();
-        var uname = String(username || '').trim().toLowerCase();
-        var u = d.users.filter(function (x) { return x.username === uname; })[0];
-        if (!u) fail('not_found', 'مفيش حساب باسم المستخدم ده على الجهاز.');
-        return hashSecret(password, u.salt, u.iterations).then(function (h) {
-          if (!sameSecret(h, u.passHash)) fail('bad_password', 'كلمة السر غلط.');
-          setSession('rep', u.id);
-          var out = clone(u);
-          delete out.passHash; delete out.salt; delete out.recHash; delete out.recSalt;
-          return out;
-        });
-      });
+    signup: function () {
+      return Promise.reject(Object.assign(new Error(
+        'الحسابات بتتعمل من عند صاحب الحساب بس. لو عندك كود تفعيل، سجّل دخول بالحساب اللي اتعملك وبعدين دخّل الكود.'
+      ), { code: 'backend_pending' }));
     },
 
-    recover: function (payload) {
-      return wait(150).then(function () {
-        var d = db();
-        var uname = String(payload.username || '').trim().toLowerCase();
-        var u = d.users.filter(function (x) { return x.username === uname; })[0];
-        if (!u) fail('not_found', 'مفيش حساب باسم المستخدم ده.');
-        if (!u.recHash) fail('unsupported', 'الحساب ده مش مفعّل عليه رمز استرجاع.');
-        var code = String(payload.code || '').trim().toUpperCase();
-        var password = String(payload.password || '');
-        if (password.length < 6) fail('invalid', 'كلمة السر الجديدة 6 حروف على الأقل.');
-        return hashSecret(code, u.recSalt, 60000).then(function (h) {
-          if (!sameSecret(h, u.recHash)) fail('bad_code', 'رمز الاسترجاع غلط.');
-          var salt = randomSalt();
-          u.salt = salt;
-          u.iterations = PBKDF2_ITERATIONS;
-          return hashSecret(password, salt, PBKDF2_ITERATIONS).then(function (nh) {
-            u.passHash = nh;
-            writeDb(d);
-            return true;
-          });
-        });
-      });
+    recover: function () {
+      return Promise.reject(Object.assign(new Error(
+        'استرجاع كلمة السر بقى من عند صاحب الحساب: هو اللي يعمل reset من لوحة الباك إند. مفيش رسايل SMS في التطبيق.'
+      ), { code: 'unsupported' }));
     },
 
     changePassword: function (payload) {
-      return wait(150).then(function () {
-        var d = db();
-        var me = requireUser(d);
-        var u = d.users.filter(function (x) { return x.id === me.id; })[0];
+      payload = payload || {};
+      return wait(0).then(function () {
+        requireSession();
         if (String(payload.password || '').length < 6) fail('invalid', 'كلمة السر الجديدة 6 حروف على الأقل.');
-        return hashSecret(String(payload.current || ''), u.salt, u.iterations).then(function (h) {
-          if (!sameSecret(h, u.passHash)) fail('bad_password', 'كلمة السر الحالية غلط.');
-          var salt = randomSalt();
-          return hashSecret(String(payload.password), salt, PBKDF2_ITERATIONS).then(function (nh) {
-            u.salt = salt;
-            u.passHash = nh;
-            u.iterations = PBKDF2_ITERATIONS;
-            writeDb(d);
-            return true;
+        var me = mirror().rep;
+        return SB.signIn(me.username, payload.current).then(function () {
+          return SB.ensureToken();
+        }).then(function (token) {
+          return fetch(SB.config.url + '/auth/v1/user', {
+            method: 'PUT',
+            headers: {
+              apikey: SB.config.key,
+              Authorization: 'Bearer ' + token,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ password: String(payload.password) })
           });
+        }).then(function (res) {
+          if (!res.ok) return res.text().then(function (t) {
+            var msg = 'مش عارف يغيّر كلمة السر.';
+            try { msg = JSON.parse(t).msg || JSON.parse(t).message || msg; } catch (e) { /* keep */ }
+            throw Object.assign(new Error(msg), { code: 'server' });
+          });
+          return true;
         });
-      });
-    },
-
-    demoLogin: function () {
-      return wait(80).then(function () {
-        var d = db();
-        var u = d.users.filter(function (x) { return x.isDemo; })[0];
-        if (!u) {
-          var seed = global.MO_AMIN_SEED || [];
-          var seedAreas = Array.isArray(seed) ? seed : (seed.areas || []);
-          u = {
-            id: 'u_demo', name: 'محمد أمين', username: 'demo', phone: '01000000001',
-            areas: seedAreas.map(function (a) { return a.name; }),
-            salt: randomSalt(), iterations: PBKDF2_ITERATIONS, passHash: null,
-            recSalt: randomSalt(), recHash: null,
-            createdAt: addDays(localDate(), -60), isDemo: true
-          };
-          d.users.push(u);
-          var n = 0;
-          seedAreas.forEach(function (area) {
-            (area.merchants || []).forEach(function (name) {
-              n++;
-              d.merchants.push({
-                id: 'm_' + pad(n), repId: u.id, name: name, ownerName: '', phone: '',
-                area: area.name, notes: '', createdAt: addDays(localDate(), -60)
-              });
-            });
-          });
-          writeDb(d);
-        }
-        setSession('rep', u.id);
-        var out = clone(u);
-        delete out.passHash; delete out.salt; delete out.recHash; delete out.recSalt;
-        return out;
+      }).catch(function (e) {
+        if (e && e.code === 'bad_credentials') throw Object.assign(new Error('كلمة السر الحالية غلط.'), { code: 'bad_password' });
+        throw e;
       });
     },
 
     logout: function () {
-      return wait(50).then(function () { setSession(null); return true; });
+      return SB.signOut().then(function () {
+        clearSessionDay();
+        M = null;
+        try { localStorage.removeItem(DB_KEY); } catch (e) { /* ignore */ }
+        return true;
+      });
     },
 
-    signOut: function () {
-      return wait(40).then(function () { setSession(null); return true; });
-    },
+    signOut: function () { return API.logout(); },
 
     currentUser: function () {
-      return wait(40).then(function () {
-        var d = db();
-        var u = currentUser(d);
-        if (u) ensureAutoClose(d);
-        return u;
+      return wait(0).then(function () {
+        if (!signedIn()) return null;
+        if (sessionExpiredByDay()) {
+          SB.signOut(); clearSessionDay(); M = null;
+          return null;
+        }
+        return hydrate(false).then(function (m) {
+          if (!m.rep) return null;
+          return {
+            id: m.rep.id, name: m.rep.name, username: m.rep.username,
+            phone: m.rep.phone, areas: m.rep.areas.slice(), isOwner: m.rep.isOwner,
+            access: accessOut()
+          };
+        });
       });
+    },
+
+    access: function () { return wait(0).then(accessOut); },
+
+    redeemCode: function (code) {
+      return wait(0).then(function () {
+        requireSession();
+        var c = String(code || '').trim().toUpperCase();
+        if (!c) fail('invalid', 'اكتب كود التجديد اللي جالك من صاحب الحساب.');
+        return SB.rpc('redeem_access_code', { p_code: c }).then(function (res) {
+          M = null;
+          try { localStorage.removeItem(DB_KEY); } catch (e) { /* ignore */ }
+          return hydrate(true).then(function () {
+            return { accessUntil: res && res.access_until, periodDays: res && res.period_days, access: accessOut() };
+          });
+        }).catch(function (e) {
+          var msg = (e && e.message) || '';
+          if (/مش موجود/.test(msg)) throw Object.assign(new Error('الكود مش موجود — راجع الحروف.'), { code: 'code_invalid' });
+          if (/استُخدم/.test(msg)) throw Object.assign(new Error('الكود ده استُخدم قبل كده.'), { code: 'code_used' });
+          if (/انتهت/.test(msg)) throw Object.assign(new Error('صلاحية الكود خلصت — اطلب كود جديد.'), { code: 'code_expired' });
+          if (/مش بتاع الحساب/.test(msg)) throw Object.assign(new Error('الكود ده مش بتاع الحساب ده.'), { code: 'code_wrong_rep' });
+          throw e;
+        });
+      });
+    },
+
+    receiptUrl: function (path) {
+      if (!path) return Promise.reject(Object.assign(new Error('مفيش صورة.'), { code: 'not_found' }));
+      return SB.signedUrl('receipts', path, 3600);
     },
 
     updateProfile: function (payload) {
-      return wait(200).then(function () {
-        var d = db();
-        var me = requireUser(d);
-        var u = d.users.filter(function (x) { return x.id === me.id; })[0];
-        if (payload.name) u.name = String(payload.name).trim();
-        if (payload.areas) {
-          var areas = payload.areas.map(function (a) { return String(a || '').trim(); })
-            .filter(function (a, i, arr) { return a && arr.indexOf(a) === i; });
-          if (!areas.length) fail('invalid', 'لازم منطقة واحدة على الأقل.');
-          u.areas = areas;
-        }
-        writeDb(d);
-        var out = clone(u);
-        delete out.passHash; delete out.salt; delete out.recHash; delete out.recSalt;
-        return out;
-      });
-    },
-
-    /* --- المالك وأكواد التفعيل --- */
-
-    ownerExists: function () {
-      return wait(30).then(function () { return !!db().owner; });
-    },
-
-    ownerCurrent: function () {
-      return wait(30).then(function () {
-        var s = sessionRaw();
-        if (!s || s.kind !== 'owner') return null;
-        var o = db().owner;
-        return o && o.id === s.id ? { id: o.id, name: o.name, username: o.username } : null;
-      });
-    },
-
-    createOwner: function (payload) {
-      return wait(150).then(function () {
-        var d = db();
-        if (d.owner) fail('exists', 'فيه حساب مالك على الجهاز بالفعل.');
-        var name = String(payload.name || '').trim();
-        var username = String(payload.username || '').trim().toLowerCase();
-        var password = String(payload.password || '');
-        if (name.length < 3) fail('invalid', 'اكتب اسمك بالكامل.');
-        if (!/^[a-z0-9._-]{3,20}$/.test(username)) fail('invalid', 'اسم المستخدم 3–20 حرف إنجليزي أو أرقام.');
-        if (password.length < 6) fail('invalid', 'كلمة السر 6 حروف على الأقل.');
-        var salt = randomSalt();
-        var owner = { id: uid('o'), name: name, username: username, salt: salt, iterations: PBKDF2_ITERATIONS, passHash: null, createdAt: localDate() };
-        return hashSecret(password, salt, PBKDF2_ITERATIONS).then(function (h) {
-          owner.passHash = h;
-          d.owner = owner;
-          writeDb(d);
-          setSession('owner', owner.id);
-          return { id: owner.id, name: owner.name, username: owner.username };
+      return wait(0).then(function () {
+        requireSession();
+        canWrite();
+        var m = mirror();
+        var patch = {};
+        if (payload && payload.name) patch.display_name = String(payload.name).trim();
+        if (payload && payload.phone) patch.phone = digits(payload.phone);
+        return SB.rest('reps').eq('id', m.rep.id).update(patch).then(function () {
+          if (payload.name) m.rep.name = String(payload.name).trim();
+          if (payload.phone) m.rep.phone = digits(payload.phone);
+          save();
+          return API.currentUser();
         });
       });
+    },
+
+    /* --- صاحب الحساب --- */
+
+    ownerExists: function () { return Promise.resolve(true); },
+
+    ownerCurrent: function () {
+      return wait(0).then(function () {
+        if (!signedIn()) return null;
+        return hydrate(false).then(function (m) {
+          if (!m.rep || !m.rep.isOwner) return null;
+          return { id: m.rep.id, name: m.rep.name, username: m.rep.username };
+        }).catch(function () { return null; });
+      });
+    },
+
+    createOwner: function () {
+      return Promise.reject(Object.assign(new Error(
+        'حساب صاحب الشركة بيتعمل من لوحة الباك إند مرة واحدة، مش من التطبيق.'
+      ), { code: 'backend_pending' }));
     },
 
     ownerLogin: function (username, password) {
-      return wait(140).then(function () {
-        var d = db();
-        var o = d.owner;
-        if (!o) fail('not_found', 'مفيش حساب مالك على الجهاز.');
-        if (String(username || '').trim().toLowerCase() !== o.username) fail('not_found', 'بيانات المالك غلط.');
-        return hashSecret(String(password || ''), o.salt, o.iterations).then(function (h) {
-          if (!sameSecret(h, o.passHash)) fail('bad_password', 'كلمة السر غلط.');
-          setSession('owner', o.id);
-          return { id: o.id, name: o.name, username: o.username };
+      return SB.signIn(username, password).then(function () {
+        stampSessionDay();
+        M = null;
+        try { localStorage.removeItem(DB_KEY); } catch (e) { /* ignore */ }
+        return hydrate(true);
+      }).then(function (m) {
+        if (!m.rep || !m.rep.isOwner) {
+          return SB.signOut().then(function () {
+            M = null;
+            fail('not_owner', 'الحساب ده مش حساب صاحب الشركة.');
+          });
+        }
+        return { id: m.rep.id, name: m.rep.name, username: m.rep.username };
+      });
+    }
+,
+
+    /* --- شاشة صاحب الحساب: المناديب والأكواد --- */
+
+    listReps: function () {
+      return wait(0).then(function () {
+        requireSession();
+        requireOwner();
+        return Promise.all([
+          SB.rest('reps').select('id,username,display_name,phone,is_owner,is_active,access_until,created_at').order('created_at', false),
+          SB.rest('clients').select('created_by')
+        ]).then(function (r) {
+          var counts = {};
+          (r[1] || []).forEach(function (c) { counts[c.created_by] = (counts[c.created_by] || 0) + 1; });
+          var list = (r[0] || []).map(function (x) {
+            return {
+              id: x.id, name: x.display_name, username: x.username, phone: x.phone || '',
+              isOwner: !!x.is_owner, isActive: !!x.is_active,
+              accessUntil: x.access_until, createdAt: x.created_at,
+              merchants: counts[x.id] || 0
+            };
+          });
+          var m = mirror();
+          m.owner.reps = list;
+          save();
+          return list;
         });
+      });
+    },
+
+    listCodes: function () {
+      return wait(0).then(function () {
+        requireSession();
+        requireOwner();
+        return SB.rest('access_codes')
+          .select('code,kind,rep_id,period_days,issued_at,expires_at,used_at,used_by,note')
+          .order('issued_at', false).limit(200)
+          .then(function (rows) {
+            var nowIso = new Date().toISOString();
+            return (rows || []).map(function (c) {
+              var state = c.used_at ? 'used' : (c.expires_at && c.expires_at < nowIso ? 'expired' : 'unused');
+              return {
+                id: c.code, code: c.code, kind: c.kind, repId: c.rep_id,
+                periodDays: c.period_days, issuedAt: c.issued_at, expiresAt: c.expires_at,
+                usedAt: c.used_at, note: c.note, state: state
+              };
+            });
+          });
       });
     },
 
     generateCode: function (payload) {
       payload = payload || {};
-      return wait(120).then(function () {
-        var d = db();
-        if (!d.owner) fail('not_found', 'مفيش حساب مالك.');
-        var days = Number(payload.days || 7);
-        if (!(days >= 1 && days <= 90)) days = 7;
-        var alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-        var bytes = new Uint8Array(8);
-        crypto.getRandomValues(bytes);
-        var raw = '';
-        for (var i = 0; i < bytes.length; i++) raw += alphabet[bytes[i] % alphabet.length];
-        var code = raw.slice(0, 4) + '-' + raw.slice(4);
-        var rec = {
-          id: uid('ac'), code: code, createdAt: new Date().toISOString(),
-          expiresAt: new Date(Date.now() + days * 24 * 3600 * 1000).toISOString(),
-          usedAt: null, usedBy: null, usedByName: null, revokedAt: null
-        };
-        d.codes.push(rec);
-        writeDb(d);
-        return clone(rec);
+      return wait(0).then(function () {
+        requireSession();
+        requireOwner();
+        var kind = payload.kind === 'activation' ? 'activation' : 'renewal';
+        if (kind === 'renewal' && !payload.repId) fail('invalid', 'كود التجديد لازم يكون لمندوب معيّن.');
+        return SB.rpc('issue_access_code', {
+          p_rep: payload.repId || null,
+          p_kind: kind,
+          p_period_days: Number(payload.days || 30),
+          p_valid_days: payload.validDays == null ? 30 : Number(payload.validDays),
+          p_note: payload.note || null
+        }).then(function (res) {
+          return { code: res.code, kind: res.kind, periodDays: res.period_days, expiresAt: res.expires_at, repId: res.rep_id };
+        });
       });
     },
 
-    listCodes: function () {
-      return wait(60).then(function () {
-        var d = db();
-        var now = new Date().toISOString();
-        return d.codes.slice().sort(function (a, b) { return a.createdAt < b.createdAt ? 1 : -1; })
-          .map(function (c) {
-            var state = c.revokedAt ? 'revoked' : (c.usedAt ? 'used' : (c.expiresAt < now ? 'expired' : 'unused'));
-            return {
-              id: c.id, code: c.code, createdAt: c.createdAt, expiresAt: c.expiresAt,
-              usedAt: c.usedAt, usedByName: c.usedByName, revokedAt: c.revokedAt, state: state
-            };
+    revokeCode: function (code) {
+      return wait(0).then(function () {
+        requireSession();
+        requireOwner();
+        return SB.rest('access_codes').eq('code', String(code))
+          .update({ expires_at: new Date().toISOString() }).then(function () { return true; });
+      });
+    },
+
+    /* --- إنشاء وحذف حساب مندوب (دوال على السيرفر) --- */
+
+    createRep: function (payload) {
+      payload = payload || {};
+      return wait(0).then(function () {
+        requireSession();
+        requireOwner();
+        var username = String(payload.username || '').trim().toLowerCase();
+        if (!/^[a-z0-9._-]{3,20}$/.test(username)) fail('invalid', 'اسم المستخدم 3–20 حرف إنجليزي أو أرقام (ونقطة أو شرطة).');
+        if (String(payload.password || '').length < 6) fail('invalid', 'كلمة السر 6 حروف على الأقل.');
+        if (String(payload.name || '').trim().length < 3) fail('invalid', 'اكتب اسم المندوب.');
+        return SB.invoke('create-rep', {
+          username: username,
+          password: String(payload.password),
+          display_name: String(payload.name).trim(),
+          phone: digits(payload.phone) || null,
+          access_days: payload.accessDays ? Number(payload.accessDays) : null
+        }).then(function (res) {
+          return res || {};
+        }).catch(function (e) {
+          var msg = String((e && e.message) || '');
+          if (/already been registered|already registered|duplicate|مستخدم/i.test(msg)) {
+            fail('duplicate', 'الاسم ده مستخدم بالفعل — اختار اسم تاني.');
+          }
+          if (/not owner|owner only|forbidden|401|403/i.test(msg)) {
+            fail('forbidden', 'العملية دي لصاحب الحساب بس.');
+          }
+          throw e;
+        });
+      });
+    },
+
+    deleteRep: function (payload) {
+      payload = payload || {};
+      return wait(0).then(function () {
+        requireSession();
+        requireOwner();
+        var body = payload.repId ? { rep_id: payload.repId } : { username: payload.username };
+        return SB.invoke('delete-rep', body).then(function (res) { return res || {}; })
+          .catch(function (e) {
+            var msg = String((e && e.message) || '');
+            if (/owner/i.test(msg)) fail('forbidden', 'مش ممكن تحذف حساب صاحب الشركة.');
+            throw e;
           });
       });
     },
 
-    revokeCode: function (id) {
-      return wait(100).then(function () {
-        var d = db();
-        var c = d.codes.filter(function (x) { return x.id === id; })[0];
-        if (!c) fail('not_found', 'الكود مش موجود.');
-        if (c.usedAt) fail('used', 'الكود ده مستخدم بالفعل — مش ممكن يتلغى.');
-        c.revokedAt = new Date().toISOString();
-        writeDb(d);
-        return true;
+    /* --- دفتر محمد أمين: بيتحمّل من السيرفر مرة واحدة على حسابه --- */
+
+    moAminPreview: function () {
+      return wait(0).then(function () {
+        var seed = seedAreas();
+        var total = 0;
+        seed.forEach(function (a) { total += (a.merchants || []).length; });
+        return { areasTotal: seed.length, merchantsTotal: total };
       });
     },
 
-    listReps: function () {
-      return wait(80).then(function () {
-        var d = db();
-        return d.users.filter(function (u) { return !u.isDemo; }).map(function (u) {
-          var code = d.codes.filter(function (c) { return c.usedBy === u.id; })[0];
-          return {
-            id: u.id, name: u.name, username: u.username, phone: u.phone,
-            areas: u.areas || [], createdAt: u.createdAt,
-            code: code ? code.code : null,
-            merchants: d.merchants.filter(function (m) { return m.repId === u.id; }).length
+    loadMoAminSeed: function (payload) {
+      payload = payload || {};
+      return wait(0).then(function () {
+        requireSession();
+        requireOwner();
+        var repId = payload.repId;
+        if (!repId) fail('invalid', 'اختار المندوب اللي هيتحمّل على حسابه.');
+        var seed = seedAreas();
+        var book = {
+          areas: seed.map(function (a) {
+            return {
+              name: String(a.name || '').trim(),
+              clients: (a.merchants || []).map(function (n) { return { shop_name: String(n || '').trim() }; })
+            };
+          })
+        };
+        return SB.rpc('load_client_book', { p_rep: repId, p_book: book }).then(function (res) {
+          var out = {
+            ok: !!(res && res.ok), repId: (res && res.rep_id) || repId,
+            areas: (res && res.areas) || 0, clients: (res && res.clients) || 0
           };
-        }).sort(function (a, b) { return a.createdAt < b.createdAt ? 1 : -1; });
+          // جلسة صاحب الحساب لازم تفضل شغالة بعد التحميل
+          return hydrate(true).then(function () { return out; }, function () { return out; });
+        }).catch(function (e) {
+          var msg = String((e && e.message) || '');
+          if (/بالفعل|مرتين|already/i.test(msg)) {
+            fail('already_loaded', 'دفتر المندوب ده فيه بيانات بالفعل — مينفعش يتحمّل مرتين.');
+          }
+          throw e;
+        });
       });
     },
 
-    /* --- التجار --- */
+    /* --- العملاء (اللي في التطبيق اسمهم تجار) --- */
 
     listMerchants: function (opts) {
       opts = opts || {};
-      return wait(90).then(function () {
-        var d = db();
-        var me = requireUser(d);
-        var list = ownMerchants(d, me.id).slice();
-        if (opts.area) list = list.filter(function (m) { return m.area === opts.area; });
+      return wait(0).then(function () { return hydrate(false); }).then(function (m) {
+        var list = m.clients.filter(function (c) { return c.is_active !== false; });
+        if (opts.area) list = list.filter(function (c) { return areaName(c.area_id) === opts.area; });
         if (opts.search) {
           var q = String(opts.search).trim();
-          list = list.filter(function (m) {
-            return (m.name + ' ' + (m.ownerName || '') + ' ' + m.phone).indexOf(q) > -1;
+          list = list.filter(function (c) {
+            return ((c.shop_name || '') + ' ' + (c.owner_name || '') + ' ' + (c.phone || '')).indexOf(q) > -1;
           });
         }
-        var out = list.map(function (m) { return merchantOut(d, m); });
+        var out = list.map(function (c) { return clientOut(c); });
         out.sort(function (a, b) { return b.balance - a.balance; });
         return out;
       });
     },
 
     getMerchant: function (id) {
-      return wait(70).then(function () {
-        var d = db();
-        var me = requireUser(d);
-        var m = ownMerchants(d, me.id).filter(function (x) { return x.id === id; })[0];
-        if (!m) fail('not_found', 'التاجر مش موجود في قائمتك.');
-        var out = merchantOut(d, m);
+      return wait(0).then(function () { return hydrate(false); }).then(function (m) {
+        var c = m.clients.filter(function (x) { return x.id === id; })[0];
+        if (!c) fail('not_found', 'العميل مش موجود في قائمتك.');
+        var out = clientOut(c);
         var running = 0;
-        out.movements = movementsOf(d, m.id)
-          .sort(function (a, b) { return (a.date + a.createdAt) > (b.date + b.createdAt) ? 1 : -1; })
+        out.movements = movementsOf(id)
+          .sort(function (a, b) { return (a.occurred_at > b.occurred_at) ? 1 : -1; })
           .map(function (x) {
-            running = round2(running + (x.type === 'send' ? x.amount : -x.amount));
+            var t = TYPE_FROM_DB[x.type] || x.type;
+            running = round2(running + (t === 'send' ? x.amount : -x.amount));
             return {
-              id: x.id, type: x.type, amount: x.amount, method: x.method,
-              date: x.date, createdAt: x.createdAt, note: x.note, receipt: x.receipt,
-              runningBalance: running
+              id: x.id, type: t, amount: x.amount, method: x.method, date: x.day,
+              createdAt: x.created_at, note: x.note || '', receipt: x.receipt_path || null,
+              pendingSync: !!x.pendingSync, runningBalance: running
             };
           });
         return out;
@@ -779,58 +1033,68 @@
     },
 
     saveMerchant: function (payload) {
-      return wait(260).then(function () {
-        var d = db();
-        var me = requireUser(d);
+      payload = payload || {};
+      return wait(0).then(function () {
+        requireSession();
+        canWrite();
+        var m = mirror();
         var name = String(payload.name || '').trim();
         var phone = digits(payload.phone);
         if (name.length < 2) fail('invalid', 'اكتب اسم المحل.');
         if (phone && phone.length !== 11) fail('invalid', 'رقم الموبايل لازم 11 رقم.');
         var opening = round2(num(payload.openingBalance));
         if (opening < 0) fail('invalid', 'الرصيد الافتتاحي مش ممكن يكون بالسالب.');
+        var wantedArea = String(payload.area || (m.rep.areas && m.rep.areas[0]) || '').trim();
+        if (!wantedArea) fail('invalid', 'اكتب المنطقة الأول.');
 
-        var m;
-        if (payload.id) {
-          m = ownMerchants(d, me.id).filter(function (x) { return x.id === payload.id; })[0];
-          if (!m) fail('not_found', 'التاجر مش موجود.');
-        } else {
-          m = { id: uid('m'), repId: me.id, createdAt: localDate() };
-          d.merchants.push(m);
-        }
-        m.name = name;
-        m.ownerName = String(payload.ownerName || '').trim();
-        m.phone = phone;
-        m.area = String(payload.area || (me.areas && me.areas[0]) || '').trim();
-        m.notes = String(payload.notes || '').trim();
+        return ensureArea(wantedArea).then(function (areaId) {
+          if (payload.id) {
+            var c = m.clients.filter(function (x) { return x.id === payload.id; })[0];
+            if (!c) fail('not_found', 'العميل مش موجود.');
+            c.shop_name = name;
+            c.owner_name = String(payload.ownerName || '').trim();
+            c.phone = phone;
+            c.area_id = areaId;
+            c.note = String(payload.notes || '').trim();
+            c.pendingSync = true;
+            enqueue({
+              kind: 'clientUpdate', key: c.id,
+              payload: { id: c.id, shop_name: c.shop_name, owner_name: c.owner_name, phone: c.phone, area_id: c.area_id, note: c.note }
+            });
+            save(); touchSync();
+            return flush().then(function () { return clientOut(c); });
+          }
 
-        if (m.area && me.areas.indexOf(m.area) === -1) {
-          var u = d.users.filter(function (x) { return x.id === me.id; })[0];
-          u.areas = (u.areas || []).concat([m.area]);
-        }
-
-        // رصيد افتتاحي للتاجر الجديد = حركة «إرسال»
-        if (!payload.id && opening > 0) {
-          d.movements.push({
-            id: uid('mv'), clientId: uuid(), repId: me.id, merchantId: m.id,
-            type: 'send', amount: opening, method: 'cash', date: localDate(),
-            note: 'رصيد افتتاحي', receipt: null, createdAt: new Date().toISOString()
+          var row = {
+            id: uuid(), shop_name: name, owner_name: String(payload.ownerName || '').trim(),
+            phone: phone, area_id: areaId, note: String(payload.notes || '').trim(),
+            is_active: true, created_at: new Date().toISOString(), pendingSync: true
+          };
+          m.clients.push(row);
+          m.balances = null;
+          enqueue({
+            kind: 'client', key: row.id,
+            payload: { id: row.id, shop_name: row.shop_name, owner_name: row.owner_name, phone: row.phone, area_id: row.area_id, note: row.note }
           });
-        }
-
-        markPending(m);
-        writeDb(d);
-        return merchantOut(d, m);
+          if (opening > 0) {
+            pushMovement({ merchantId: row.id, type: 'send', amount: opening, method: 'cash', note: 'رصيد افتتاحي', date: localDate() });
+          }
+          save(); touchSync();
+          return flush().then(function () { return clientOut(row); });
+        });
       });
     },
 
-    /* --- الحركات (إرسال / تحصيل) --- */
+    /* --- الحركات (بعت / حصلت / مرتجع) --- */
 
     createMovement: function (payload) {
-      return wait(420).then(function () {
-        var d = db();
-        var me = requireUser(d);
-        var m = ownMerchants(d, me.id).filter(function (x) { return x.id === payload.merchantId; })[0];
-        if (!m) fail('not_found', 'التاجر مش موجود في قائمتك.');
+      payload = payload || {};
+      return wait(0).then(function () {
+        requireSession();
+        canWrite();
+        var m = mirror();
+        var c = m.clients.filter(function (x) { return x.id === payload.merchantId; })[0];
+        if (!c) fail('not_found', 'العميل مش موجود في قائمتك.');
 
         var type = payload.type;
         if (['send', 'collect', 'ret'].indexOf(type) === -1) fail('invalid', 'نوع الحركة غلط.');
@@ -841,15 +1105,12 @@
         var amount = round2(num(payload.amount));
         if (!(amount > 0)) fail('invalid', type === 'send' ? 'اكتب المبلغ اللي بعتّه.' : 'اكتب المبلغ اللي حصّلته.');
 
-        // حارس التحصيل الزايد: ممنوع إلا بتأكيد صريح
         if (type === 'collect') {
-          var bal = merchantStats(d, m).balance;
+          var bal = statsFor(c.id).balance;
           if (bal >= 0 && amount > bal && !payload.confirmOverage) {
-            var err = new Error('المبلغ أكبر من رصيد التاجر بـ ' + round2(amount - bal) +
-              ' ج.م. راجع الرقم، ولو التحصيل الزايد صح أكّده.');
-            err.code = 'overage';
-            err.detail = { balance: bal, overage: round2(amount - bal) };
-            throw err;
+            fail('overage',
+              'المبلغ أكبر من رصيد العميل بـ ' + round2(amount - bal) + ' ج.م. راجع الرقم، ولو التحصيل الزايد صح أكّده.',
+              { balance: bal, overage: round2(amount - bal) });
           }
         }
 
@@ -857,106 +1118,103 @@
         var date = payload.date || today;
         if (date > today) fail('invalid', 'التاريخ في المستقبل.');
         if (date < today) fail('locked', 'الأيام اللي فاتت مقفولة — سجّل الحركة بتاريخ النهاردة.');
-        if (isDayClosed(d, me.id, date)) fail('locked', 'قفلت يوم النهاردة — افتحه الأول لو محتاج تسجل حركة جديدة.');
+        if (isDayClosed(date)) fail('locked', 'قفلت يوم النهاردة — افتحه الأول لو محتاج تسجل حركة جديدة.');
 
-        var clientId = payload.clientId || uuid();
-        var existing = d.movements.filter(function (x) { return x.clientId === clientId; })[0];
-        if (existing) return { duplicate: true, movement: clone(existing), merchant: merchantStats(d, m) };
+        var movementId = payload.clientId || uuid();
+        var existing = m.movements.filter(function (x) { return x.id === movementId; })[0];
+        if (existing) {
+          return { duplicate: true, movement: clone(existing), merchant: statsFor(c.id) };
+        }
 
-        var mv = {
-          id: uid('mv'), clientId: clientId, repId: me.id, merchantId: m.id,
-          type: type, amount: amount, method: method, date: date,
-          note: String(payload.note || '').trim(),
-          receipt: type === 'collect' ? (payload.receipt || null) : null,
-          createdAt: new Date().toISOString()
-        };
-        d.movements.push(mv);
-        markPending(mv);
-        writeDb(d);
-        return { duplicate: false, movement: clone(mv), merchant: merchantStats(d, m), offline: !isOnline() };
-      });
-    },
-
-    listMovements: function (opts) {
-      opts = opts || {};
-      return wait(90).then(function () {
-        var d = db();
-        var me = requireUser(d);
-        var list = d.movements.filter(function (x) { return x.repId === me.id; });
-        if (opts.merchantId) list = list.filter(function (x) { return x.merchantId === opts.merchantId; });
-        if (opts.type) list = list.filter(function (x) { return x.type === opts.type; });
-        if (opts.from) list = list.filter(function (x) { return x.date >= opts.from; });
-        if (opts.to) list = list.filter(function (x) { return x.date <= opts.to; });
-        list.sort(function (a, b) { return (b.date + b.createdAt) > (a.date + a.createdAt) ? 1 : -1; });
-        return list.map(function (x) {
-          var m = d.merchants.filter(function (y) { return y.id === x.merchantId; })[0];
+        var mv = pushMovement({
+          id: movementId, merchantId: c.id, type: type, amount: amount, method: method,
+          note: String(payload.note || '').trim(), date: date,
+          receipt: type === 'collect' ? payload.receipt : null
+        });
+        save();
+        touchSync();
+        var p = flush();
+        return p.then(function () {
           return {
-            id: x.id, type: x.type, amount: x.amount, method: x.method, date: x.date,
-            note: x.note, receipt: !!x.receipt,
-            merchantId: x.merchantId, merchantName: m ? m.name : '—'
+            duplicate: false, movement: clone(mv), merchant: statsFor(c.id),
+            offline: !isOnline() || !!mv.pendingSync,
+            queued: !!mv.pendingSync
           };
         });
       });
     },
 
+    listMovements: function (opts) {
+      opts = opts || {};
+      return wait(0).then(function () { return hydrate(false); }).then(function (m) {
+        var list = m.movements.slice();
+        if (opts.merchantId) list = list.filter(function (x) { return x.client_id === opts.merchantId; });
+        if (opts.type) list = list.filter(function (x) { return TYPE_FROM_DB[x.type] === opts.type; });
+        if (opts.from) list = list.filter(function (x) { return x.day >= opts.from; });
+        if (opts.to) list = list.filter(function (x) { return x.day <= opts.to; });
+        list.sort(function (a, b) { return (b.day + b.created_at) > (a.day + a.created_at) ? 1 : -1; });
+        return list.map(function (x) {
+          var c = m.clients.filter(function (y) { return y.id === x.client_id; })[0];
+          return {
+            id: x.id, type: TYPE_FROM_DB[x.type] || x.type, amount: x.amount, method: x.method,
+            date: x.day, note: x.note || '', receipt: !!x.receipt_path, pendingSync: !!x.pendingSync,
+            merchantId: x.client_id, merchantName: c ? c.shop_name : '—'
+          };
+        });
+      });
+    }
+,
+
     /* --- كشف اليوم --- */
 
     daySheet: function (date) {
-      return wait(120).then(function () {
-        var d = db();
-        var me = requireUser(d);
-        ensureAutoClose(d);
+      return wait(0).then(function () { return hydrate(false); }).then(function (m) {
+        autoClose();
         date = date || localDate();
-        var t = dayTotals(d, me.id, date);
-        var totals = returnsTotals(d, me.id);
-        var opening = openingFor(d, me.id, date);
-        var handed = handoversOn(d, me.id, date);
-        var rec = dayRecord(d, me.id, date);
+        var t = dayTotals(date);
+        var totals = returnsTotals();
+        var opening = openingFor(date);
+        var handed = handoversOn(date);
+        var rec = dayRow(date);
         var today = localDate();
-        var isClosed = (rec && rec.closedAt) ? true : date < today;
+        var closed = (rec && rec.closed_at) ? true : date < today;
+        var me = m.rep;
 
         return {
           date: date,
-          rep: { id: me.id, name: me.name, areas: me.areas, phone: me.phone },
-          byArea: areaBreakdown(d, me.id, date),
+          rep: { id: me.id, name: me.name, areas: me.areas.slice(), phone: me.phone },
+          byArea: areaBreakdown(date),
           opening: opening,
-          hasOpening: !!(rec && rec.openedAt),
-          sent: t.sent,
-          collected: t.collected,
-          cash: t.cash,
-          fawry: t.fawry,
-          wallet: t.wallet,
-          returns: t.returns,
-          count: t.collectsCount,
-          sendsCount: t.sendsCount,
-          movementsCount: t.movements.length,
-          merchantsCount: t.merchantsCount,
+          hasOpening: !!(rec && (rec.opened_at || Number(rec.opening_balance) > 0)),
+          sent: t.sent, collected: t.collected, cash: t.cash, fawry: t.fawry, wallet: t.wallet,
+          returns: t.returns, count: t.collectsCount, sendsCount: t.sendsCount,
+          movementsCount: t.movements.length, merchantsCount: t.merchantsCount,
           cashInHand: round2(opening + t.cash - handed),
           handedAll: handed,
-          balanceTotal: totals.returns,
-          overage: totals.overage,
-          netBalance: totals.net,
+          balanceTotal: totals.returns, overage: totals.overage, netBalance: totals.net,
           merchantsWithBalance: totals.merchantsWithBalance,
-          closed: isClosed,
-          closedAt: rec ? rec.closedAt : null,
+          closed: closed,
+          closedAt: rec ? rec.closed_at : null,
           closedAuto: rec ? !!rec.auto : false,
-          canClose: !isClosed && date === today,
-          canReopen: !!(rec && rec.closedAt) && !rec.auto && date === today,
-          snapshot: rec ? rec.snapshot : null,
-          movements: t.movements
-            .sort(function (a, b) { return b.createdAt > a.createdAt ? 1 : -1; })
+          canClose: !closed && date === today,
+          canReopen: !!(rec && rec.closed_at) && !rec.auto && date === today,
+          snapshot: rec ? rec.snapshot || null : null,
+          canWrite: accessOut().canWrite,
+          movements: t.movements.slice()
+            .sort(function (a, b) { return b.created_at > a.created_at ? 1 : -1; })
             .map(function (x) {
-              var m = d.merchants.filter(function (y) { return y.id === x.merchantId; })[0];
+              var c = m.clients.filter(function (y) { return y.id === x.client_id; })[0];
               return {
-                id: x.id, type: x.type, amount: x.amount, method: x.method,
-                note: x.note, createdAt: x.createdAt, receipt: !!x.receipt,
-                merchantName: m ? m.name : '—'
+                id: x.id, type: TYPE_FROM_DB[x.type] || x.type, amount: x.amount, method: x.method,
+                note: x.note || '', createdAt: x.created_at, receipt: !!x.receipt_path,
+                pendingSync: !!x.pendingSync,
+                merchantName: c ? c.shop_name : '—'
               };
             }),
-          handovers: d.handovers.filter(function (h) { return h.repId === me.id; })
-            .sort(function (a, b) { return b.createdAt > a.createdAt ? 1 : -1; })
+          handovers: m.handovers.slice()
+            .sort(function (a, b) { return (b.handed_at || '') > (a.handed_at || '') ? 1 : -1; })
             .map(function (h) {
-              return { id: h.id, amount: h.amount, date: h.date, note: h.note, createdAt: h.createdAt };
+              return { id: h.id, amount: h.amount, date: h.day, note: h.note || '', createdAt: h.handed_at };
             })
         };
       });
@@ -965,35 +1223,32 @@
     /* --- كشف نهاية اليوم --- */
 
     report: function (date) {
-      return wait(140).then(function () {
-        var d = db();
-        var me = requireUser(d);
-        ensureAutoClose(d);
+      return wait(0).then(function () { return hydrate(false); }).then(function (m) {
+        autoClose();
         date = date || localDate();
-        var rec = dayRecord(d, me.id, date);
-        var mv = d.movements.filter(function (x) { return x.repId === me.id && x.date === date; });
-        var merchants = ownMerchants(d, me.id);
+        var rec = dayRow(date);
+        var mv = dayMovements(date);
 
         var byMerchant = {};
         mv.forEach(function (x) {
-          var row = byMerchant[x.merchantId];
-          if (!row) row = byMerchant[x.merchantId] = { sent: 0, collected: 0, ret: 0, methods: [], notes: [] };
-          if (x.type === 'send') row.sent = round2(row.sent + x.amount);
-          else if (x.type === 'collect') row.collected = round2(row.collected + x.amount);
-          else row.ret = round2((row.ret || 0) + x.amount);
+          var row = byMerchant[x.client_id];
+          if (!row) row = byMerchant[x.client_id] = { sent: 0, collected: 0, ret: 0, methods: [], notes: [] };
+          if (x.type === 'sent') row.sent = round2(row.sent + x.amount);
+          else if (x.type === 'collected') row.collected = round2(row.collected + x.amount);
+          else row.ret = round2(row.ret + x.amount);
           if (row.methods.indexOf(x.method) === -1) row.methods.push(x.method);
           if (x.note) row.notes.push(x.note);
         });
 
-        var rows = merchants.map(function (m) {
-          var act = byMerchant[m.id];
+        var rows = m.clients.map(function (c) {
+          var act = byMerchant[c.id];
           if (!act) return null;
-          var st = merchantStats(d, m);
+          var st = statsFor(c.id);
           return {
-            merchantId: m.id, merchantName: m.name, ownerName: m.ownerName || '',
-            area: m.area || '', phone: m.phone || '',
-            sentToday: act.sent, collectedToday: act.collected, retToday: act.ret || 0,
-            returnsToday: round2(act.sent - act.collected - (act.ret || 0)),
+            merchantId: c.id, merchantName: c.shop_name, ownerName: c.owner_name || '',
+            area: areaName(c.area_id), phone: c.phone || '',
+            sentToday: act.sent, collectedToday: act.collected, retToday: act.ret,
+            returnsToday: round2(act.sent - act.collected - act.ret),
             sent: st.sent, collected: st.collected, balance: st.balance,
             methods: act.methods, note: act.notes.join(' — ')
           };
@@ -1002,84 +1257,75 @@
           return b.sentToday - a.sentToday;
         });
 
-        var t = dayTotals(d, me.id, date);
-        var totals = returnsTotals(d, me.id);
-        var opening = openingFor(d, me.id, date);
-        var handed = handoversOn(d, me.id, date);
+        var t = dayTotals(date);
+        var totals = returnsTotals();
+        var opening = openingFor(date);
+        var handed = handoversOn(date);
 
         var areasCovered = [];
-        rows.forEach(function (r) {
-          if (r.area && areasCovered.indexOf(r.area) === -1) areasCovered.push(r.area);
-        });
+        rows.forEach(function (r) { if (r.area && areasCovered.indexOf(r.area) === -1) areasCovered.push(r.area); });
         var visited = {};
-        mv.forEach(function (x) { visited[x.merchantId] = true; });
-        var notVisited = merchants.filter(function (m) {
-          return !visited[m.id] && merchantStats(d, m).balance > 0;
+        mv.forEach(function (x) { visited[x.client_id] = true; });
+        var notVisited = m.clients.filter(function (c) {
+          return !visited[c.id] && statsFor(c.id).balance > 0;
         });
 
         return {
           date: date,
-          rep: { name: me.name, phone: me.phone, areas: me.areas },
+          rep: { name: m.rep.name, phone: m.rep.phone, areas: m.rep.areas.slice() },
           areasCovered: areasCovered,
           opening: opening,
-          hasOpening: !!(rec && rec.openedAt),
-          sent: t.sent,
-          collected: t.collected,
-          cash: t.cash, wallet: t.wallet, fawry: t.fawry,
-          returnsToday: t.returns,
-          retToday: t.ret,
-          merchantsCount: t.merchantsCount,
-          transactionsCount: t.movements.length,
-          collectsCount: t.collectsCount,
-          sendsCount: t.sendsCount,
+          hasOpening: !!(rec && (rec.opened_at || Number(rec.opening_balance) > 0)),
+          sent: t.sent, collected: t.collected, cash: t.cash, wallet: t.wallet, fawry: t.fawry,
+          returnsToday: t.returns, retToday: t.ret,
+          merchantsCount: t.merchantsCount, transactionsCount: t.movements.length,
+          collectsCount: t.collectsCount, sendsCount: t.sendsCount,
           handed: handed,
           expectedInHand: round2(opening + t.cash - handed),
-          balanceTotal: totals.returns,
-          overage: totals.overage,
-          netBalance: totals.net,
+          balanceTotal: totals.returns, overage: totals.overage, netBalance: totals.net,
           rows: rows,
           sentTotal: round2(rows.reduce(function (s, r) { return s + r.sentToday; }, 0)),
           collectedTotal: round2(rows.reduce(function (s, r) { return s + r.collectedToday; }, 0)),
           returnsTotal: round2(rows.reduce(function (s, r) { return s + Math.max(0, r.returnsToday); }, 0)),
           overageTotal: round2(rows.reduce(function (s, r) { return s + Math.max(0, -r.returnsToday); }, 0)),
           notVisitedCount: notVisited.length,
-          notVisited: notVisited.map(function (m) { return m.name; }),
+          notVisited: notVisited.map(function (c) { return c.shop_name; }),
           note: rec && rec.note ? rec.note : '',
-          closed: isDayClosed(d, me.id, date),
-          closedAt: rec ? rec.closedAt : null,
+          closed: isDayClosed(date),
+          closedAt: rec ? rec.closed_at : null,
           closedAuto: rec ? !!rec.auto : false
         };
       });
     },
 
     setDayNote: function (date, note) {
-      return wait(180).then(function () {
-        var d = db();
-        var me = requireUser(d);
+      return wait(0).then(function () {
+        requireSession();
+        canWrite();
         date = date || localDate();
         if (date !== localDate()) fail('locked', 'ملاحظات اليوم بتتكتب في يومها بس.');
-        if (isDayClosed(d, me.id, date)) fail('locked', 'اليوم مقفول — افتحه الأول لو محتاج تعدّل الملاحظات.');
-        var rec = ensureDayRecord(d, me.id, date);
+        if (isDayClosed(date)) fail('locked', 'اليوم مقفول — افتحه الأول لو محتاج تعدّل الملاحظات.');
+        var rec = ensureDayRecord(date);
         rec.note = String(note || '').trim();
-        writeDb(d);
+        rec.pendingSync = true;
+        saveDay(date);
+        save();
+        flush();
         return clone(rec);
       });
     },
 
     listDays: function () {
-      return wait(90).then(function () {
-        var d = db();
-        var me = requireUser(d);
-        return d.days.filter(function (x) { return x.repId === me.id; })
-          .sort(function (a, b) { return a.date < b.date ? 1 : -1; })
+      return wait(0).then(function () { return hydrate(false); }).then(function (m) {
+        return m.days.slice()
+          .sort(function (a, b) { return a.day < b.day ? 1 : -1; })
           .map(function (x) {
-            var t = dayTotals(d, me.id, x.date);
+            var t = dayTotals(x.day);
             return {
-              date: x.date, opening: x.opening, note: x.note || '',
-              closedAt: x.closedAt, auto: !!x.auto,
-              collected: x.snapshot ? x.snapshot.collected : t.collected,
-              sent: x.snapshot ? x.snapshot.sent : t.sent,
-              closingCash: x.snapshot ? x.snapshot.closingCash : null
+              date: x.day, opening: x.opening_balance, note: x.note || '',
+              closedAt: x.closed_at, auto: !!x.auto,
+              collected: t.collected, sent: t.sent,
+              closingCash: x.snapshot ? x.snapshot.closingCash : round2(openingFor(x.day) + t.cash - handoversOn(x.day))
             };
           });
       });
@@ -1088,31 +1334,35 @@
     /* --- تسليم النقدية --- */
 
     createHandover: function (payload) {
-      return wait(300).then(function () {
-        var d = db();
-        var me = requireUser(d);
+      payload = payload || {};
+      return wait(0).then(function () {
+        requireSession();
+        canWrite();
+        var m = mirror();
         var amount = round2(num(payload.amount));
         if (!(amount > 0)) fail('invalid', 'اكتب المبلغ اللي سلّمته.');
-
         var today = localDate();
-        var inHand = cashInHandOn(d, me.id, today);
+        var inHand = cashInHand(today);
         if (amount > inHand) fail('invalid', 'المبلغ أكبر من النقدية اللي في يدك (' + inHand + ' ج.م).');
+        if (isDayClosed(today)) fail('locked', 'قفلت يوم النهاردة — افتحه الأول لو محتاج تسجل تسليم جديد.');
 
         var clientId = payload.clientId || uuid();
-        var existing = d.handovers.filter(function (h) { return h.clientId === clientId; })[0];
+        var existing = m.handovers.filter(function (h) { return h.id === clientId; })[0];
         if (existing) return { duplicate: true, handover: clone(existing) };
 
-        if (isDayClosed(d, me.id, today)) fail('locked', 'قفلت يوم النهاردة — افتحه الأول لو محتاج تسجل تسليم جديد.');
-
+        var now = new Date().toISOString();
         var h = {
-          id: uid('h'), clientId: clientId, repId: me.id, amount: amount,
-          date: today, note: String(payload.note || '').trim(),
-          createdAt: new Date().toISOString()
+          id: clientId, rep_id: m.rep.id, amount: amount, note: String(payload.note || '').trim(),
+          handed_at: now, created_at: now, day: today, pendingSync: true
         };
-        d.handovers.push(h);
-        markPending(h);
-        writeDb(d);
-        return { duplicate: false, handover: clone(h), cashInHand: cashInHandOn(d, me.id, today) };
+        m.handovers.push(h);
+        enqueue({
+          kind: 'handover', key: h.id,
+          payload: { id: h.id, rep_id: h.rep_id, amount: h.amount, note: h.note || null, handed_at: h.handed_at, created_at: h.created_at }
+        });
+        save();
+        flush();
+        return { duplicate: false, handover: clone(h), cashInHand: cashInHand(today) };
       });
     },
 
@@ -1120,134 +1370,162 @@
 
     closeDay: function (payload) {
       payload = payload || {};
-      return wait(340).then(function () {
-        var d = db();
-        var me = requireUser(d);
+      return wait(0).then(function () {
+        requireSession();
+        canWrite();
         var today = localDate();
         var date = payload.date || today;
         if (date > today) fail('invalid', 'مش ممكن تقفل يوم لسه ما جاش.');
         if (date < today) fail('locked', 'اليوم ده مقفول خلاص.');
-        var rec0 = dayRecord(d, me.id, date);
-        if (rec0 && rec0.closedAt) fail('locked', 'اليوم ده مقفول بالفعل.');
+        var rec0 = dayRow(date);
+        if (rec0 && rec0.closed_at) fail('locked', 'اليوم ده مقفول بالفعل.');
 
-        var available = cashInHandOn(d, me.id, date);
-        var amount = payload.handoverAmount === '' || payload.handoverAmount == null
+        var available = cashInHand(date);
+        var amount = (payload.handoverAmount === '' || payload.handoverAmount == null)
           ? available : round2(num(payload.handoverAmount));
         if (amount < 0) fail('invalid', 'المبلغ غلط.');
         if (amount > available) fail('invalid', 'مش ممكن تسلّم أكتر من اللي في يدك (' + available + ' ج.م).');
 
-        var rep = d.users.filter(function (u) { return u.id === me.id; })[0];
-        var rec = closeDayInternal(d, rep, date, amount, false, payload.note);
-        writeDb(d);
-        return rec;
+        if (amount > 0) {
+          var h = {
+            id: uuid(), rep_id: mirror().rep.id, amount: amount,
+            note: payload.note || 'تسليم عند قفل اليوم',
+            handed_at: new Date().toISOString(), day: date, pendingSync: true
+          };
+          mirror().handovers.push(h);
+          enqueue({
+            kind: 'handover', key: h.id,
+            payload: { id: h.id, rep_id: h.rep_id, amount: h.amount, note: h.note, handed_at: h.handed_at, created_at: h.handed_at }
+          });
+        }
+
+        var rec = ensureDayRecord(date);
+        rec.closed_at = new Date().toISOString();
+        rec.auto = false;
+        rec.pendingSync = true;
+        saveDay(date);
+        save();
+        flush();
+        return clone(rec);
       });
     },
 
     reopenDay: function (date) {
-      return wait(200).then(function () {
-        var d = db();
-        var me = requireUser(d);
+      return wait(0).then(function () {
+        requireSession();
+        canWrite();
         var today = localDate();
         date = date || today;
         if (date !== today) fail('locked', 'الأيام اللي فاتت مقفولة نهائيًا — مش ممكن تفتحها.');
-        var rec = dayRecord(d, me.id, date);
-        if (!rec || !rec.closedAt) fail('not_found', 'اليوم مفتوح أصلًا.');
+        var rec = dayRow(date);
+        if (!rec || !rec.closed_at) fail('not_found', 'اليوم مفتوح أصلًا.');
         if (rec.auto) fail('locked', 'اليوم ده اتقفل تلقائيًا ومش ممكن يتفتح.');
-        rec.closedAt = null;
+        rec.closed_at = null;
         rec.snapshot = null;
         rec.auto = false;
-        writeDb(d);
+        rec.pendingSync = true;
+        saveDay(date);
+        save();
+        flush();
         return true;
       });
     },
 
     setOpening: function (payload) {
       payload = payload || {};
-      return wait(260).then(function () {
-        var d = db();
-        var me = requireUser(d);
+      return wait(0).then(function () {
+        requireSession();
+        canWrite();
         var today = localDate();
         var date = payload.date || today;
         if (date !== today) fail('locked', 'افتتاحية اليوم بتتكتب في يومها بس.');
-        if (isDayClosed(d, me.id, date)) fail('locked', 'اليوم مقفول — افتحه الأول لو محتاج تعدّل الافتتاحية.');
+        if (isDayClosed(date)) fail('locked', 'اليوم مقفول — افتحه الأول لو محتاج تعدّل الافتتاحية.');
         var opening = round2(num(payload.opening));
         if (opening < 0) fail('invalid', 'الافتتاحية مش ممكن تكون بالسالب.');
-        var rec = ensureDayRecord(d, me.id, date);
-        rec.opening = opening;
-        rec.openedAt = new Date().toISOString();
-        writeDb(d);
+        var rec = ensureDayRecord(date);
+        rec.opening_balance = opening;
+        rec.opened_at = new Date().toISOString();
+        rec.pendingSync = true;
+        saveDay(date);
+        save();
+        flush();
         return clone(rec);
       });
-    },
+    }
+,
 
-    /* --- استيراد تجار من ملف قديم --- */
+    /* --- استيراد عملاء من ملف قديم --- */
 
     importMerchants: function (payload) {
-      return wait(420).then(function () {
-        var d = db();
-        var me = requireUser(d);
+      payload = payload || {};
+      return wait(0).then(function () {
+        requireSession();
+        canWrite();
+        var m = mirror();
         var items = payload.items || [];
         var result = { created: 0, updated: 0, skipped: 0, errors: [] };
-        var defaultArea = (me.areas && me.areas[0]) || '';
+        var defaultArea = (m.rep.areas && m.rep.areas[0]) || '';
 
-        items.forEach(function (it, i) {
-          var name = String(it.name || '').trim();
-          if (name.length < 2) {
-            result.errors.push('صف ' + (i + 1) + ': اسم المحل ناقص');
-            result.skipped++;
-            return;
-          }
-          var phone = digits(it.phone);
-          if (phone && phone.length !== 11) phone = '';
-
-          var existing = ownMerchants(d, me.id).filter(function (m) {
-            if (phone && digits(m.phone) === phone) return true;
-            return !phone && m.name.trim() === name;
-          })[0];
-
-          if (existing) {
-            if (it.mode === 'update') {
-              existing.name = name;
-              existing.ownerName = String(it.ownerName || existing.ownerName || '').trim();
-              if (phone) existing.phone = phone;
-              existing.area = String(it.area || existing.area || defaultArea).trim();
-              result.updated++;
-            } else {
+        return items.reduce(function (chain, it, i) {
+          return chain.then(function () {
+            var name = String(it.name || '').trim();
+            if (name.length < 2) {
+              result.errors.push('صف ' + (i + 1) + ': اسم المحل ناقص');
               result.skipped++;
+              return null;
             }
-            return;
-          }
+            var phone = digits(it.phone);
+            if (phone && phone.length !== 11) phone = '';
 
-          var m = {
-            id: uid('m'), repId: me.id, createdAt: localDate(),
-            name: name,
-            ownerName: String(it.ownerName || '').trim(),
-            phone: phone,
-            area: String(it.area || defaultArea).trim(),
-            notes: String(it.notes || '').trim()
-          };
-          d.merchants.push(m);
-          markPending(m);
+            var existing = m.clients.filter(function (c) {
+              if (phone && digits(c.phone) === phone) return true;
+              return !phone && String(c.shop_name || '').trim() === name;
+            })[0];
 
-          var opening = round2(num(it.balance));
-          if (opening > 0) {
-            d.movements.push({
-              id: uid('mv'), clientId: uuid(), repId: me.id, merchantId: m.id,
-              type: 'send', amount: opening, method: 'cash', date: localDate(),
-              note: 'رصيد افتتاحي (استيراد)', receipt: null, createdAt: new Date().toISOString()
+            if (existing) {
+              if (it.mode === 'update') {
+                existing.shop_name = name;
+                existing.owner_name = String(it.ownerName || existing.owner_name || '').trim();
+                if (phone) existing.phone = phone;
+                existing.pendingSync = true;
+                enqueue({
+                  kind: 'clientUpdate', key: existing.id,
+                  payload: {
+                    id: existing.id, shop_name: existing.shop_name, owner_name: existing.owner_name,
+                    phone: existing.phone, area_id: existing.area_id, note: existing.note
+                  }
+                });
+                result.updated++;
+              } else {
+                result.skipped++;
+              }
+              return null;
+            }
+
+            return ensureArea(String(it.area || defaultArea).trim()).then(function (areaId) {
+              var row = {
+                id: uuid(), shop_name: name, owner_name: String(it.ownerName || '').trim(),
+                phone: phone, area_id: areaId, note: String(it.notes || '').trim(),
+                is_active: true, created_at: new Date().toISOString(), pendingSync: true
+              };
+              m.clients.push(row);
+              enqueue({
+                kind: 'client', key: row.id,
+                payload: { id: row.id, shop_name: row.shop_name, owner_name: row.owner_name, phone: row.phone, area_id: row.area_id, note: row.note }
+              });
+              var opening = round2(num(it.balance));
+              if (opening > 0) {
+                pushMovement({ merchantId: row.id, type: 'send', amount: opening, method: 'cash', note: 'رصيد افتتاحي (استيراد)', date: localDate() });
+              }
+              result.created++;
+              return null;
             });
-          }
-
-          if (m.area && me.areas.indexOf(m.area) === -1) {
-            var u = d.users.filter(function (x) { return x.id === me.id; })[0];
-            u.areas = (u.areas || []).concat([m.area]);
-            me.areas = u.areas;
-          }
-          result.created++;
+          });
+        }, Promise.resolve()).then(function () {
+          save();
+          touchSync();
+          return flush().then(function () { return result; });
         });
-
-        writeDb(d);
-        return result;
       });
     },
 
@@ -1255,100 +1533,105 @@
 
     history: function (opts) {
       opts = opts || {};
-      return wait(110).then(function () {
-        var d = db();
-        var me = requireUser(d);
-        var merchants = ownMerchants(d, me.id);
+      return wait(0).then(function () { return hydrate(false); }).then(function (m) {
         var byId = {};
-        merchants.forEach(function (m) { byId[m.id] = m; });
+        m.clients.forEach(function (c) { byId[c.id] = c; });
 
-        var list = d.movements.filter(function (x) { return x.repId === me.id; });
-        if (opts.from) list = list.filter(function (x) { return x.date >= opts.from; });
-        if (opts.to) list = list.filter(function (x) { return x.date <= opts.to; });
-        if (opts.type) list = list.filter(function (x) { return x.type === opts.type; });
-        if (opts.merchantId) list = list.filter(function (x) { return x.merchantId === opts.merchantId; });
-        if (opts.area) list = list.filter(function (x) { var m = byId[x.merchantId]; return m && m.area === opts.area; });
+        var list = m.movements.slice();
+        if (opts.from) list = list.filter(function (x) { return x.day >= opts.from; });
+        if (opts.to) list = list.filter(function (x) { return x.day <= opts.to; });
+        if (opts.type) list = list.filter(function (x) { return TYPE_FROM_DB[x.type] === opts.type; });
+        if (opts.merchantId) list = list.filter(function (x) { return x.client_id === opts.merchantId; });
+        if (opts.area) list = list.filter(function (x) { var c = byId[x.client_id]; return c && areaName(c.area_id) === opts.area; });
         if (opts.search) {
           var q = String(opts.search).trim();
           list = list.filter(function (x) {
-            var m = byId[x.merchantId];
-            if (!m) return false;
-            return (m.name + ' ' + (m.ownerName || '') + ' ' + m.phone + ' ' + (x.note || '')).indexOf(q) > -1;
+            var c = byId[x.client_id];
+            if (!c) return false;
+            return ((c.shop_name || '') + ' ' + (c.owner_name || '') + ' ' + (c.phone || '') + ' ' + (x.note || '')).indexOf(q) > -1;
           });
         }
-        list.sort(function (a, b) { return (b.date + b.createdAt) > (a.date + a.createdAt) ? 1 : -1; });
+        list.sort(function (a, b) { return (b.day + b.created_at) > (a.day + a.created_at) ? 1 : -1; });
 
         var rows = list.map(function (x) {
-          var m = byId[x.merchantId] || { name: '—', area: '' };
+          var c = byId[x.client_id] || { shop_name: '—', area_id: null };
           return {
-            id: x.id, type: x.type, amount: x.amount, method: x.method, date: x.date,
-            createdAt: x.createdAt, note: x.note, receipt: !!x.receipt,
-            merchantId: x.merchantId, merchantName: m.name, area: m.area || ''
+            id: x.id, type: TYPE_FROM_DB[x.type] || x.type, amount: x.amount, method: x.method,
+            date: x.day, createdAt: x.created_at, note: x.note || '', receipt: !!x.receipt_path,
+            pendingSync: !!x.pendingSync,
+            merchantId: x.client_id, merchantName: c.shop_name, area: areaName(c.area_id)
           };
         });
 
         return {
-          rows: rows,
-          count: rows.length,
+          rows: rows, count: rows.length,
           sent: sum(rows.filter(function (r) { return r.type === 'send'; })),
           collected: sum(rows.filter(function (r) { return r.type === 'collect'; })),
           cash: sum(rows.filter(function (r) { return r.type === 'collect' && r.method === 'cash'; })),
-          merchants: merchants.map(function (m) { return { id: m.id, name: m.name, area: m.area }; })
+          merchants: m.clients.map(function (c) { return { id: c.id, name: c.shop_name, area: areaName(c.area_id) }; })
         };
       });
     },
 
     /* --- طابور المزامنة --- */
 
-    outbox: function () {
-      return wait(30).then(function () { return outboxState(db()); });
-    },
+    outbox: function () { return wait(0).then(outboxState); },
 
-    // لما النت يرجع: بنثبّت اللي اتسجل وقت الانقطاع. لما الباك اند يتوصل،
-    // هنا بالظبط بيتم رفع الحركات للسيرفر قبل ما العلامة تتشال.
     sync: function () {
-      return wait(180).then(function () {
-        var d = db();
-        var n = 0;
-        d.movements.forEach(function (x) { if (x.pendingSync) { delete x.pendingSync; n++; } });
-        d.merchants.forEach(function (x) { if (x.pendingSync) { delete x.pendingSync; n++; } });
-        d.handovers.forEach(function (x) { if (x.pendingSync) { delete x.pendingSync; n++; } });
-        if (n) writeDb(d);
-        return { synced: n, online: isOnline() };
+      if (!isOnline()) return Promise.resolve({ online: false, synced: 0, pending: outboxState().pending });
+      var before = mirror().outbox.length;
+      return flush().then(function (st) {
+        var after = mirror().outbox.length;
+        touchSync();
+        return { online: true, synced: Math.max(0, before - after), pending: st.pending, failed: st.failed };
       });
     },
 
-    isOnline: function () { return isOnline(); },
-
-    /* --- نسخة احتياطية --- */
+    isOnline: isOnline,
 
     exportJson: function () {
-      return wait(120).then(function () {
-        var d = db();
-        var me = requireUser(d);
+      return wait(0).then(function () {
+        var m = mirror();
         return {
-          app: 'tahseel', version: VERSION, exportedAt: new Date().toISOString(),
-          rep: me,
-          merchants: ownMerchants(d, me.id),
-          movements: d.movements.filter(function (x) { return x.repId === me.id; }),
-          handovers: d.handovers.filter(function (h) { return h.repId === me.id; }),
-          days: d.days.filter(function (x) { return x.repId === me.id; })
+          exportedAt: new Date().toISOString(),
+          app: 'تحصيل',
+          backend: 'supabase',
+          rep: m.rep,
+          access: m.access,
+          areas: m.areas,
+          clients: m.clients.map(function (c) { return clientOut(c); }),
+          movements: m.movements.map(function (x) {
+            return {
+              id: x.id, clientId: x.client_id, merchantName: (m.clients.filter(function (c) { return c.id === x.client_id; })[0] || {}).shop_name || '—',
+              type: TYPE_FROM_DB[x.type] || x.type, amount: x.amount, method: x.method,
+              date: x.day, note: x.note || '', receipt: x.receipt_path || null, createdAt: x.created_at
+            };
+          }),
+          days: m.days, handovers: m.handovers,
+          pendingQueue: m.outbox.length
         };
       });
     },
 
     resetAll: function () {
-      return wait(150).then(function () {
-        try { localStorage.removeItem(DB_KEY); localStorage.removeItem(SESSION_KEY); } catch (e) { /* ignore */ }
+      return SB.signOut().then(function () {
+        clearSessionDay();
+        M = null;
+        try {
+          localStorage.removeItem(DB_KEY);
+          localStorage.removeItem('tahseel.db.v6');
+          localStorage.removeItem('tahseel.session.v6');
+        } catch (e) { /* ignore */ }
         return true;
       });
     },
 
     today: function () { return localDate(); },
-    addDays: function (d, n) { return addDays(d, n); },
-    COLLECT_METHODS: COLLECT_METHODS,
-    SEND_METHODS: SEND_METHODS
+    addDays: addDays
   };
 
   global.API = API;
+  global.API.COLLECT_METHODS = COLLECT_METHODS;
+  global.API.SEND_METHODS = SEND_METHODS;
+  global.API.RET_METHODS = RET_METHODS;
 })(window);
