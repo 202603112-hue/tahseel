@@ -38,7 +38,7 @@
             var isSend = r.type === 'send';
             return '<div class="row">' +
               '<div class="avatar" style="' + (isSend ? 'background:#eef2f7;color:#40546d' : '') + '">' +
-                (isSend ? '↗' : '↘') + '</div>' +
+                UI.icon(isSend ? 'out' : 'in', 18) + '</div>' +
               '<div class="body"><div class="title">' + UI.esc(r.merchantName) + '</div>' +
                 '<div class="sub">' + UI.timeOf(r.createdAt) + ' · ' + UI.esc(r.area || '') +
                 (r.note ? ' · ' + UI.esc(r.note) : '') + '</div></div>' +
